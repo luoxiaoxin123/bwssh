@@ -15,10 +15,10 @@ python3 macos/package.py --arch arm64 --version 1.0.6
 # Intel Mac 使用 --arch x86_64
 ```
 
-输出目录为 `artifacts/macos/<arch>/`，包含应用、ZIP、DMG 和 `SHA256SUMS`。
+输出目录为 `artifacts/macos/<arch>/`，包含 `bwssh.app` 和 DMG。
 打包脚本使用临时签名，不包含 Developer ID 签名和 Apple 公证。
 
-统一的 [CI](../.github/workflows/ci.yml) 和 [Release](../.github/workflows/release.yml) 工作流会分别在 ARM 和 Intel runner 上运行测试、检查按需启动、构建安装包，并校验签名和架构。CI 每次提交自动上传 Debug 构建产物（保留 14 天）；发布 GitHub Release 时，两种架构的 ZIP、DMG 和校验文件会随 Windows 安装包一起上传到该 Release。
+统一的 [CI](../.github/workflows/ci.yml) 和 [Release](../.github/workflows/release.yml) 工作流会分别在 ARM 和 Intel runner 上运行测试、检查按需启动、构建 DMG，并校验签名和架构。CI 每次提交自动上传 Debug DMG（保留 14 天）；发布 GitHub Release 时，两种架构的 DMG 会随 Windows 安装包一起上传到该 Release。
 
 ## 本地验证
 

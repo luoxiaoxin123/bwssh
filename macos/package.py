@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Build a native, ad-hoc-signed app, ZIP and DMG. No third-party build dependencies."""
+"""Build a native, ad-hoc-signed app and DMG. No third-party build dependencies."""
 import argparse
-import hashlib
 import pathlib
 import platform
 import plistlib
@@ -58,11 +57,6 @@ run("lipo", str(macos / "bwssh"), "-verify_arch", args.arch)
 run(str(macos / "bwssh"), "--version") if platform.machine() == args.arch else None
 suffix = "-debug" if args.configuration == "debug" else ""
 basename = f"bwssh-{args.version}-macos-{args.arch}{suffix}"
-archive = out / (basename + ".zip")
-if archive.exists():
-    archive.unlink()
-run("ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(app), str(archive))
-outputs = [archive]
 if not args.skip_dmg:
     staging = out / "dmg-staging"
     if staging.exists():
@@ -75,6 +69,4 @@ if not args.skip_dmg:
         image.unlink()
     run("hdiutil", "create", "-volname", "bwssh", "-srcfolder", str(staging), "-ov", "-format", "UDZO", str(image))
     shutil.rmtree(staging)
-    outputs.append(image)
-(out / "SHA256SUMS").write_text("".join(f"{hashlib.sha256(file.read_bytes()).hexdigest()}  {file.name}\n" for file in outputs))
 print("\nArtifacts: " + str(out))

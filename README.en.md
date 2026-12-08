@@ -61,7 +61,7 @@ Requires macOS 13 or later. Apple Silicon and Intel Macs are supported.
    | M-series chip | `bwssh-x.y.z-macos-arm64.dmg` |
    | Intel chip | `bwssh-x.y.z-macos-x86_64.dmg` |
 
-2. Open the downloaded `.dmg`, drag `bwssh.app` into Applications, and open it. You can also download and extract the `.zip`.
+2. Open the downloaded `.dmg`, drag `bwssh.app` into Applications, and open it.
 3. Allow notifications when asked, so you can handle approvals in the top-right corner. If notifications were denied earlier, enable them in System Settings → Notifications → bwssh.
 
 The macOS package is not yet notarized by Apple, so macOS may block the first launch. After checking the download source, use "Open Anyway" in System Settings → Privacy & Security. After an update, macOS may ask for Keychain access again.

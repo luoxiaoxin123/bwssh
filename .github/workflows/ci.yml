@@ -87,10 +87,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: bwssh-macos-${{ matrix.arch }}-debug
-          path: |
-            artifacts/macos/${{ matrix.arch }}/*-debug.zip
-            artifacts/macos/${{ matrix.arch }}/*-debug.dmg
-            artifacts/macos/${{ matrix.arch }}/SHA256SUMS
+          path: artifacts/macos/${{ matrix.arch }}/*-debug.dmg
           if-no-files-found: error
           retention-days: 14
 

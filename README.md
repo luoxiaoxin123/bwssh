@@ -61,7 +61,7 @@ https://github.com/user-attachments/assets/364c4304-048a-4365-b49c-174211e559ef
    | M 系列芯片 | `bwssh-x.y.z-macos-arm64.dmg` |
    | Intel 芯片 | `bwssh-x.y.z-macos-x86_64.dmg` |
 
-2. 打开下载的 `.dmg`，把 `bwssh.app` 拖到“应用程序”文件夹，再打开它。也可以下载并解压 `.zip`。
+2. 打开下载的 `.dmg`，把 `bwssh.app` 拖到“应用程序”文件夹，再打开它。
 3. 首次运行时允许 bwssh 发送通知，之后才能在右上角直接处理密钥审批。如果之前没允许，可以到“系统设置 → 通知 → bwssh”中开启。
 
 当前 macOS 包尚未通过 Apple 公证，首次打开可能被系统拦截。确认下载来源后，可到“系统设置 → 隐私与安全性”中选择“仍要打开”。更新后，系统也可能再次询问是否允许访问钥匙串。

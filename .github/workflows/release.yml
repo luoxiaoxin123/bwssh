@@ -141,7 +141,7 @@ jobs:
       - name: Verify SSH on-demand cold and warm launch
         run: python3 macos/check-on-demand.py
 
-      - name: Build native application, ZIP and DMG
+      - name: Build native application and DMG
         env:
           PACKAGE_VERSION: ${{ steps.version.outputs.value }}
           PACKAGE_ARCH: ${{ matrix.arch }}
@@ -152,10 +152,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: bwssh-macos-${{ steps.version.outputs.value }}-${{ matrix.arch }}
-          path: |
-            artifacts/macos/${{ matrix.arch }}/*.zip
-            artifacts/macos/${{ matrix.arch }}/*.dmg
-            artifacts/macos/${{ matrix.arch }}/SHA256SUMS
+          path: artifacts/macos/${{ matrix.arch }}/*.dmg
           if-no-files-found: error
           retention-days: 30
 
@@ -165,7 +162,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
           PACKAGE_ARCH: ${{ matrix.arch }}
-        run: |
-          dir="artifacts/macos/$PACKAGE_ARCH"
-          cp "$dir/SHA256SUMS" "$dir/SHA256SUMS-macos-$PACKAGE_ARCH.txt"
-          gh release upload "$RELEASE_TAG" "$dir"/*.zip "$dir"/*.dmg "$dir/SHA256SUMS-macos-$PACKAGE_ARCH.txt" --clobber
+        run: gh release upload "$RELEASE_TAG" "artifacts/macos/$PACKAGE_ARCH"/*.dmg --clobber
