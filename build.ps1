@@ -3,6 +3,8 @@ param(
     [string]$Version = "1.0.0",
     [ValidateSet("x64", "arm64")]
     [string]$Architecture = "x64",
+    [ValidateSet("Release", "Debug")]
+    [string]$Configuration = "Release",
     # Publish and verify only; skip building the installer (used by CI).
     [switch]$SkipInstaller
 )
@@ -13,7 +15,7 @@ $installer = Join-Path $root "artifacts\installer"
 
 if (Test-Path $publish) { Remove-Item $publish -Recurse -Force }
 dotnet publish (Join-Path $root "src\BwSshAgent.App\BwSshAgent.App.csproj") `
-    -c Release -r "win-$Architecture" "-p:Platform=$Architecture" --self-contained "-p:Version=$Version" -o $publish
+    -c $Configuration -r "win-$Architecture" "-p:Platform=$Architecture" --self-contained "-p:Version=$Version" -o $publish
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed" }
 
 # Unpackaged WinUI loads compiled XAML through bwssh.pri; without it the app crashes on startup.
