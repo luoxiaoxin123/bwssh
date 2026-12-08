@@ -13,6 +13,7 @@ root = pathlib.Path(__file__).resolve().parent
 parser = argparse.ArgumentParser()
 parser.add_argument("--arch", choices=["arm64", "x86_64"], default=platform.machine())
 parser.add_argument("--version", default="1.0.6")
+parser.add_argument("--configuration", choices=["release", "debug"], default="release")
 parser.add_argument("--skip-dmg", action="store_true")
 args = parser.parse_args()
 if not re.fullmatch(r"\d+\.\d+\.\d+(?:[-.][A-Za-z0-9.]+)?", args.version):
@@ -21,8 +22,8 @@ if not re.fullmatch(r"\d+\.\d+\.\d+(?:[-.][A-Za-z0-9.]+)?", args.version):
 def run(*command):
     subprocess.run(command, check=True)
 
-run("swift", "build", "--package-path", str(root), "-c", "release", "--arch", args.arch)
-binary_dir = pathlib.Path(subprocess.check_output(["swift", "build", "--package-path", str(root), "-c", "release", "--arch", args.arch, "--show-bin-path"], text=True).strip())
+run("swift", "build", "--package-path", str(root), "-c", args.configuration, "--arch", args.arch)
+binary_dir = pathlib.Path(subprocess.check_output(["swift", "build", "--package-path", str(root), "-c", args.configuration, "--arch", args.arch, "--show-bin-path"], text=True).strip())
 out = root.parent / "artifacts" / "macos" / args.arch
 out.mkdir(parents=True, exist_ok=True)
 app = out / "bwssh.app"
@@ -55,7 +56,8 @@ run("codesign", "--force", "--sign", "-", "--identifier", "com.bwssh.macos", str
 run("codesign", "--verify", "--deep", "--strict", str(app))
 run("lipo", str(macos / "bwssh"), "-verify_arch", args.arch)
 run(str(macos / "bwssh"), "--version") if platform.machine() == args.arch else None
-basename = f"bwssh-{args.version}-macos-{args.arch}"
+suffix = "-debug" if args.configuration == "debug" else ""
+basename = f"bwssh-{args.version}-macos-{args.arch}{suffix}"
 archive = out / (basename + ".zip")
 if archive.exists():
     archive.unlink()

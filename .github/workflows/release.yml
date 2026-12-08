@@ -6,14 +6,33 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version, e.g. 1.2.3"
-        required: true
+        description: "Version, e.g. 1.2.3 (optional when release_tag is set)"
+        required: false
+        default: ""
+        type: string
+      platform:
+        description: "Target platform"
+        required: false
+        default: all
+        type: choice
+        options: [all, windows, macos]
+      release_tag:
+        description: "Existing release tag to attach packages to (optional, overrides version)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.event_name == 'release' && github.run_id || github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  installer:
+  windows:
+    name: Windows (${{ matrix.arch }})
+    if: github.event_name == 'release' || inputs.platform == 'all' || inputs.platform == 'windows'
     strategy:
       fail-fast: false
       matrix:
@@ -21,6 +40,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || github.ref }}
 
       - uses: actions/setup-dotnet@v4
         with:
@@ -30,11 +51,14 @@ jobs:
         id: version
         shell: pwsh
         env:
-          TAG: ${{ github.event.release.tag_name }}
-          INPUT: ${{ inputs.version }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          $v = if ($env:TAG) { $env:TAG } else { $env:INPUT }
-          "value=$($v.TrimStart('v', 'V'))" >> $env:GITHUB_OUTPUT
+          $raw = if ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { $env:INPUT_VERSION }
+          if ([string]::IsNullOrWhiteSpace($raw)) {
+            throw "Provide either 'version' or 'release_tag'."
+          }
+          "value=$($raw.Trim().TrimStart('v', 'V'))" >> $env:GITHUB_OUTPUT
 
       - name: Ensure OpenSSH client (used by tests)
         shell: pwsh
@@ -57,17 +81,91 @@ jobs:
         shell: pwsh
         run: ./build.ps1 -Version "${{ steps.version.outputs.value }}" -Architecture "${{ matrix.arch }}"
 
-      - name: Attach installer to release
-        if: github.event_name == 'release'
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload $env:TAG (Get-ChildItem artifacts/installer/*.exe).FullName --clobber
-
       - name: Upload artifact
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
           name: bwssh-setup-${{ steps.version.outputs.value }}-${{ matrix.arch }}
           path: artifacts/installer/*.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach installer to release
+        if: github.event_name == 'release' || inputs.release_tag != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+        run: gh release upload "$env:TAG" (Get-ChildItem artifacts/installer/*.exe).FullName --clobber
+
+  macos:
+    name: macOS (${{ matrix.arch }})
+    if: github.event_name == 'release' || inputs.platform == 'all' || inputs.platform == 'macos'
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'macos-15' || 'macos-15-intel' }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || github.ref }}
+
+      - name: Resolve version
+        id: version
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          raw="${RELEASE_TAG:-$INPUT_VERSION}"
+          if [ -z "$raw" ]; then
+            echo "Provide either 'version' or 'release_tag'." >&2
+            exit 1
+          fi
+          version="${raw#v}"
+          version="${version#V}"
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Verify native runner
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+          swift --version
+          xcode-select -p
+
+      - name: Test cryptography and real OpenSSH interoperability
+        run: swift test --package-path macos
+
+      - name: Verify SSH on-demand cold and warm launch
+        run: python3 macos/check-on-demand.py
+
+      - name: Build native application, ZIP and DMG
+        env:
+          PACKAGE_VERSION: ${{ steps.version.outputs.value }}
+          PACKAGE_ARCH: ${{ matrix.arch }}
+        run: python3 macos/package.py --arch "$PACKAGE_ARCH" --version "$PACKAGE_VERSION"
+
+      - name: Upload artifact
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bwssh-macos-${{ steps.version.outputs.value }}-${{ matrix.arch }}
+          path: |
+            artifacts/macos/${{ matrix.arch }}/*.zip
+            artifacts/macos/${{ matrix.arch }}/*.dmg
+            artifacts/macos/${{ matrix.arch }}/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach packages to release
+        if: github.event_name == 'release' || inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+          PACKAGE_ARCH: ${{ matrix.arch }}
+        run: |
+          dir="artifacts/macos/$PACKAGE_ARCH"
+          cp "$dir/SHA256SUMS" "$dir/SHA256SUMS-macos-$PACKAGE_ARCH.txt"
+          gh release upload "$RELEASE_TAG" "$dir"/*.zip "$dir"/*.dmg "$dir/SHA256SUMS-macos-$PACKAGE_ARCH.txt" --clobber

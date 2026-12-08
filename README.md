@@ -220,7 +220,7 @@ python3 macos/package.py --arch arm64 --version 1.0.6
 # Intel Mac 将 arm64 换成 x86_64
 ```
 
-安装包输出到 `artifacts/macos/<架构>/`。GitHub 的 [macOS 打包流程](.github/workflows/macos.yml) 会分别测试并生成 ARM、Intel 两份包，发布 Release 时自动上传。更多构建和调试说明见 [macOS 开发文档](macos/README.md)。
+安装包输出到 `artifacts/macos/<架构>/`。GitHub 的 [CI](.github/workflows/ci.yml) 和 [Release](.github/workflows/release.yml) 工作流会统一测试并构建 Windows（`x64`、`arm64`）与 macOS（`arm64`、`x86_64`）四份包，发布 Release 时自动上传。更多构建和调试说明见 [macOS 开发文档](macos/README.md)。
 
 ## 许可证
 

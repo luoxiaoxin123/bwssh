@@ -13,7 +13,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
+  windows:
+    name: Windows (${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
@@ -51,3 +52,49 @@ jobs:
       - name: Verify Release publish
         shell: pwsh
         run: ./build.ps1 -Version 0.0.0 -Architecture "${{ matrix.arch }}" -Configuration Release -SkipInstaller
+
+  macos:
+    name: macOS (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'macos-15' || 'macos-15-intel' }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify native runner
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+          swift --version
+          xcode-select -p
+
+      - name: Test cryptography and real OpenSSH interoperability
+        run: swift test --package-path macos
+
+      - name: Verify SSH on-demand cold and warm launch
+        run: python3 macos/check-on-demand.py
+
+      - name: Build Debug package
+        env:
+          PACKAGE_ARCH: ${{ matrix.arch }}
+        run: python3 macos/package.py --arch "$PACKAGE_ARCH" --version 0.0.0 --configuration debug
+
+      - name: Upload Debug package
+        uses: actions/upload-artifact@v4
+        with:
+          name: bwssh-macos-${{ matrix.arch }}-debug
+          path: |
+            artifacts/macos/${{ matrix.arch }}/*-debug.zip
+            artifacts/macos/${{ matrix.arch }}/*-debug.dmg
+            artifacts/macos/${{ matrix.arch }}/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Verify Release build
+        env:
+          PACKAGE_ARCH: ${{ matrix.arch }}
+        run: swift build --package-path macos -c release --arch "$PACKAGE_ARCH"

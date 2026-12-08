@@ -220,7 +220,7 @@ python3 macos/package.py --arch arm64 --version 1.0.6
 # On Intel Macs, replace arm64 with x86_64.
 ```
 
-Packages are written to `artifacts/macos/<arch>/`. The [macOS workflow](.github/workflows/macos.yml) tests and builds separate ARM and Intel packages, and uploads them when a Release is published. See the [macOS development notes](macos/README.md) for more build and debugging details.
+Packages are written to `artifacts/macos/<arch>/`. The unified [CI](.github/workflows/ci.yml) and [Release](.github/workflows/release.yml) workflows test and build Windows (`x64`, `arm64`) and macOS (`arm64`, `x86_64`) packages together, uploading installers and archives when a Release is published. See the [macOS development notes](macos/README.md) for more build and debugging details.
 
 ## License
 
