@@ -7,10 +7,14 @@ namespace BwSshAgent.App;
 public partial class App : Application
 {
     private readonly bool _background;
+    private readonly bool _launchedByToast;
+    private readonly (string? Action, string Id)? _initialToast;
 
-    public App(bool background)
+    public App(bool background, bool launchedByToast = false, (string? Action, string Id)? initialToast = null)
     {
         _background = background;
+        _launchedByToast = launchedByToast;
+        _initialToast = initialToast;
         InitializeComponent();
         // The app lives in the tray; closing the window must not end the process.
         DispatcherShutdownMode = DispatcherShutdownMode.OnExplicitShutdown;
@@ -29,6 +33,6 @@ public partial class App : Application
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
-        AppHost.Start(_background);
+        AppHost.Start(_background, _launchedByToast, _initialToast);
     }
 }

@@ -80,6 +80,16 @@ public sealed partial class DiagnosticsPage : Page, IRefreshable
         {
             L.T($"✅ 已设置：{_onDemand.SshConfigPath} 中已加入按需启动规则。", $"✅ Set up: {_onDemand.SshConfigPath} has the start-on-demand rule."),
         };
+        var exePath = Environment.ProcessPath;
+        if (!string.IsNullOrEmpty(exePath) && _onDemand.IsTaskRegisteredFor(exePath))
+        {
+            lines.Add(L.T("✅ 已注册无触发器按需启动任务（不开机自启，支持在隔离终端/Agent 中自动拉起到桌面）。", "✅ Trigger-less on-demand task registered (does not start at sign-in; auto-launches on your desktop from isolated agent terminals)."));
+        }
+        else
+        {
+            var detail = string.IsNullOrEmpty(_onDemand.LastTaskError) ? "" : $" ({_onDemand.LastTaskError})";
+            lines.Add(L.T($"⚠ 未注册按需启动计划任务{detail}；普通终端仍可直接自动拉起，隔离终端/Agent 首次冷启动将弹出系统通知引导启动。", $"⚠ On-demand scheduled task is not registered{detail}; normal terminals still auto-launch directly, and isolated agent terminals will show a notification to start bwssh."));
+        }
         if (shims.Count > 0)
         {
             lines.Add(L.T($"✅ Git Bash 中的 {string.Join("、", shims)} 会使用系统 OpenSSH（{_onDemand.BinDir}）。", $"✅ In Git Bash, {string.Join(", ", shims)} use the Windows OpenSSH client ({_onDemand.BinDir})."));

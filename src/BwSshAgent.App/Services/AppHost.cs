@@ -4,6 +4,7 @@ using BwSshAgent.Core.Updates;
 using BwSshAgent.Core;
 using BwSshAgent.Core.Approval;
 using BwSshAgent.Core.Audit;
+using BwSshAgent.Core.Native;
 using BwSshAgent.Core.Security;
 using BwSshAgent.Core.Settings;
 using BwSshAgent.Core.Ssh;
@@ -15,6 +16,7 @@ namespace BwSshAgent.App.Services;
 /// <summary>Owns all long-lived services. Lives on the UI thread; the window is created on demand.</summary>
 public sealed class AppHost
 {
+    private readonly InstanceControlPipe _controlPipe;
     private MainWindow? _mainWindow;
     private Timer? _minuteTimer;
     private DateTimeOffset _lastSyncAttempt = DateTimeOffset.MinValue;
@@ -23,6 +25,7 @@ public sealed class AppHost
     private AppHost(DispatcherQueue dispatcher)
     {
         Dispatcher = dispatcher;
+        Desktop = SessionDesktop.Current();
         Settings = AppSettings.Load();
         Session = new VaultSession();
         Accounts = new AccountManager(Session);
@@ -31,11 +34,13 @@ public sealed class AppHost
         Pipe = new AgentPipeServer(Agent, Settings.PipeName);
         Toasts = new ToastPresenter(this);
         Tray = new TrayIcon(this);
+        _controlPipe = new InstanceControlPipe(HandleControlRequest);
     }
 
     public static AppHost? Current { get; private set; }
 
     public DispatcherQueue Dispatcher { get; }
+    public string Desktop { get; }
     public AppSettings Settings { get; }
     public VaultSession Session { get; }
     public AccountManager Accounts { get; }
@@ -49,21 +54,27 @@ public sealed class AppHost
     /// <summary>Raised on the UI thread whenever anything shown in the UI may have changed.</summary>
     public event Action? StateChanged;
 
-    public static void Start(bool background)
+    public static void Start(bool background, bool launchedByToast = false, (string? Action, string Id)? initialToast = null)
     {
         var host = new AppHost(DispatcherQueue.GetForCurrentThread());
+        host.Initialize(background, launchedByToast, initialToast);
         Current = host;
-        host.Initialize(background);
+        Program.DrainPendingActivations(host);
     }
 
-    private void Initialize(bool background)
+    private void Initialize(bool background, bool launchedByToast, (string? Action, string Id)? initialToast)
     {
-        Log.Info($"Starting bwssh (background={background})");
+        Log.Info($"Starting bwssh (background={background}, toast={launchedByToast}, desktop={Desktop})");
+        if (!SessionDesktop.IsInteractiveDefault(Desktop))
+        {
+            Log.Warn($"Running on non-default desktop '{Desktop}'; windows and tray icon will not be visible on {SessionDesktop.InteractiveDefault}.");
+        }
         Session.Initialize();
         Audit.Cleanup();
         Agent.Presenter = Toasts;
         Toasts.Register();
         Tray.Create();
+        _controlPipe.Start();
 
         Session.Changed += RaiseStateChanged;
         Session.Unlocked += OnUnlocked;
@@ -100,13 +111,48 @@ public sealed class AppHost
             _ = SyncNowAsync();
         }
 
-        if (background)
+        if (initialToast is { } toast)
+        {
+            Toasts.HandleAction(toast.Action, toast.Id);
+            if (background)
+            {
+                _ = TrimMemoryLaterAsync();
+            }
+        }
+        else if (launchedByToast)
+        {
+            _ = HandleColdStartToastAsync();
+            _ = TrimMemoryLaterAsync();
+        }
+        else if (background)
         {
             _ = TrimMemoryLaterAsync();
         }
         else
         {
             ShowMainWindow();
+        }
+    }
+
+    private async Task HandleColdStartToastAsync()
+    {
+        if (!Toasts.IsRegistered)
+        {
+            ShowMainWindow();
+            return;
+        }
+        var captured = await Task.Run(() => Program.TryReadToastActivatedArgs(() => Toasts.HasReceivedInvocation));
+        if (_exiting || Toasts.HasReceivedInvocation)
+        {
+            return;
+        }
+        if (captured is { } toast)
+        {
+            Toasts.HandleAction(toast.Action, toast.Id);
+        }
+        else
+        {
+            Dispatcher.TryEnqueue(ShowMainWindow);
         }
     }
 
@@ -134,7 +180,49 @@ public sealed class AppHost
         catch (Exception ex) { Log.Error("Opening release page failed", ex); }
     }
 
-    public void OnRedirectedActivation() => Dispatcher.TryEnqueue(() => ShowMainWindow());
+    public void OnRedirectedActivation(string? action = null, string? id = null)
+    {
+        if (action != null)
+        {
+            Toasts.HandleAction(action, id);
+            return;
+        }
+        Dispatcher.TryEnqueue(ShowMainWindow);
+    }
+
+    private ControlResponse HandleControlRequest(ControlRequest request)
+    {
+        var pid = Environment.ProcessId;
+        var isHidden = !SessionDesktop.IsInteractiveDefault(Desktop);
+        var callerIsDefault = SessionDesktop.IsInteractiveDefault(request.CallerDesktop);
+
+        if (string.Equals(request.Command, "show", StringComparison.OrdinalIgnoreCase))
+        {
+            if (isHidden && callerIsDefault)
+            {
+                Log.Warn($"Yielding hidden-desktop instance ({Desktop}) to {request.CallerDesktop}");
+                Dispatcher.TryEnqueue(Exit);
+                return new ControlResponse { Ok = true, Desktop = Desktop, Pid = pid, Yielding = true };
+            }
+            Dispatcher.TryEnqueue(ShowMainWindow);
+            return new ControlResponse { Ok = true, Desktop = Desktop, Pid = pid };
+        }
+
+        if (string.Equals(request.Command, "toast", StringComparison.OrdinalIgnoreCase))
+        {
+            if (isHidden && callerIsDefault && Agent.Pending.Count == 0 &&
+                request.Action is null or "" or "open" or "start" or "start-unlock")
+            {
+                Log.Warn($"Yielding idle hidden-desktop instance ({Desktop}) for toast action '{request.Action}' on {request.CallerDesktop}");
+                Dispatcher.TryEnqueue(Exit);
+                return new ControlResponse { Ok = true, Desktop = Desktop, Pid = pid, Yielding = true };
+            }
+            Toasts.HandleAction(request.Action, request.Id);
+            return new ControlResponse { Ok = true, Desktop = Desktop, Pid = pid };
+        }
+
+        return new ControlResponse { Ok = false, Desktop = Desktop, Pid = pid };
+    }
 
     public void ShowMainWindow()
     {
@@ -244,6 +332,13 @@ public sealed class AppHost
         _minuteTimer?.Dispose();
         _mainWindow?.Close();
         Session.Lock(L.T("退出", "Exit"));
+        try
+        {
+            await _controlPipe.StopAsync().WaitAsync(TimeSpan.FromSeconds(1));
+        }
+        catch (Exception)
+        {
+        }
         try
         {
             await Pipe.StopAsync().WaitAsync(TimeSpan.FromSeconds(3));

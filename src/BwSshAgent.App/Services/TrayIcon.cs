@@ -33,6 +33,7 @@ public sealed class TrayIcon : IDisposable
     private IntPtr _iconLocked;
     private uint _taskbarCreated;
     private bool _added;
+    private bool _addFailedLogged;
 
     public TrayIcon(AppHost host)
     {
@@ -88,6 +89,11 @@ public sealed class TrayIcon : IDisposable
         if (!_added)
         {
             _added = Shell_NotifyIconW(NIM_ADD, ref data);
+            if (!_added && !_addFailedLogged)
+            {
+                _addFailedLogged = true;
+                Log.Warn($"Tray icon registration failed on desktop {Core.Native.SessionDesktop.Current()}");
+            }
         }
         else if (!Shell_NotifyIconW(NIM_MODIFY, ref data))
         {

@@ -1,4 +1,6 @@
 using System.Text;
+using System.Xml.Linq;
+using BwSshAgent.Core.Native;
 using BwSshAgent.Core.Settings;
 
 namespace BwSshAgent.Core.Tests;
@@ -130,5 +132,329 @@ public class OnDemandLaunchTests
         Assert.False(OnDemandLaunch.PipeExists(name));
         using var server = new System.IO.Pipes.NamedPipeServerStream(name);
         Assert.True(OnDemandLaunch.PipeExists(name));
+    }
+
+    [Fact]
+    public void TaskXmlIsTriggerlessAndMatchesExePath()
+    {
+        var exe = @"C:\Apps\My & Tools\bwssh.exe";
+        var xml = WindowsOnDemandTask.BuildTaskXml(exe, "S-1-5-21-100-200-1001");
+        var doc = XDocument.Parse(xml);
+        XNamespace ns = "http://schemas.microsoft.com/windows/2004/02/mit/task";
+
+        Assert.Empty(doc.Root!.Element(ns + "Triggers")!.Elements());
+        Assert.Equal("InteractiveToken", doc.Root.Element(ns + "Principals")!.Element(ns + "Principal")!.Element(ns + "LogonType")!.Value);
+        Assert.Equal("LeastPrivilege", doc.Root.Element(ns + "Principals")!.Element(ns + "Principal")!.Element(ns + "RunLevel")!.Value);
+        Assert.Equal("PT0S", doc.Root.Element(ns + "Settings")!.Element(ns + "ExecutionTimeLimit")!.Value);
+        Assert.Equal("false", doc.Root.Element(ns + "Settings")!.Element(ns + "DisallowStartIfOnBatteries")!.Value);
+        Assert.Equal("false", doc.Root.Element(ns + "Settings")!.Element(ns + "StopIfGoingOnBatteries")!.Value);
+        Assert.Equal("true", doc.Root.Element(ns + "Settings")!.Element(ns + "AllowStartOnDemand")!.Value);
+        Assert.Equal($"\"{exe}\"", doc.Root.Element(ns + "Actions")!.Element(ns + "Exec")!.Element(ns + "Command")!.Value);
+        Assert.True(WindowsOnDemandTask.XmlMatchesExe(xml, exe));
+        Assert.False(WindowsOnDemandTask.XmlMatchesExe(xml, @"E:\other\bwssh.exe"));
+
+        var withTrigger = xml.Replace("<Triggers />", "<Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>");
+        Assert.False(WindowsOnDemandTask.XmlMatchesExe(withTrigger, exe));
+
+        var disabled = xml.Replace("<Enabled>true</Enabled>", "<Enabled>false</Enabled>");
+        Assert.False(WindowsOnDemandTask.XmlMatchesExe(disabled, exe));
+
+        Assert.Equal("bwssh-agent-S-1-5-21-100", WindowsOnDemandTask.TaskNameForSid("S-1-5-21-100"));
+        Assert.Equal("bwssh-agent-user", WindowsOnDemandTask.TaskNameForSid(""));
+    }
+
+    [Fact]
+    public void EnableRefreshAndDisableSyncTheOnDemandTask()
+    {
+        var home = Path.Combine(TestEnv.Root, "home-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(home);
+        var task = new FakeOnDemandTask();
+        var onDemand = new OnDemandLaunch(home, task);
+
+        onDemand.RefreshPath(Exe);
+        Assert.Equal(0, task.RegisterCalls);
+
+        onDemand.Enable(Exe);
+        Assert.Equal(1, task.RegisterCalls);
+        Assert.True(onDemand.IsTaskRegisteredFor(Exe));
+        Assert.Null(onDemand.LastTaskError);
+
+        // Simulate upgrade where config existed without the task yet.
+        task.RegisteredExe = null;
+        onDemand.RefreshPath(Exe);
+        Assert.Equal(2, task.RegisterCalls);
+        Assert.True(onDemand.IsTaskRegisteredFor(Exe));
+
+        // Moving the exe updates both config and task.
+        var moved = @"D:\bwssh\bwssh.exe";
+        onDemand.RefreshPath(moved);
+        Assert.Equal(3, task.RegisterCalls);
+        Assert.True(onDemand.IsTaskRegisteredFor(moved));
+
+        onDemand.Disable();
+        Assert.Equal(1, task.DeleteCalls);
+        Assert.False(onDemand.IsTaskRegisteredFor(moved));
+    }
+
+    [Fact]
+    public void EnableStillSucceedsWhenTaskRegistrationIsDenied()
+    {
+        var home = Path.Combine(TestEnv.Root, "home-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(home);
+        var task = new FakeOnDemandTask { AllowRegister = false, Error = "Access denied" };
+        var onDemand = new OnDemandLaunch(home, task);
+
+        onDemand.Enable(Exe);
+        Assert.True(onDemand.IsConfigured);
+        Assert.False(onDemand.IsTaskRegisteredFor(Exe));
+        Assert.Equal("Access denied", onDemand.LastTaskError);
+    }
+
+    [Fact]
+    public void EnsureAgentUsesScheduledTaskOnHiddenDesktopWithoutDirectLaunch()
+    {
+        var pipeUp = false;
+        var directCalled = false;
+        var promptCalled = false;
+        var task = new FakeOnDemandTask
+        {
+            RegisteredExe = Exe,
+            OnStart = () => pipeUp = true,
+        };
+        var code = OnDemandLaunch.EnsureAgentCore(Exe, "test-pipe", 60, new OnDemandLaunch.EnsureHooks
+        {
+            Task = task,
+            CurrentDesktop = () => @"WinSta0\exebox-TEST",
+            PipeExists = _ => pipeUp,
+            IsMutexRunning = () => false,
+            DirectLaunch = (_, _) => { directCalled = true; return true; },
+            PromptLaunch = _ => { promptCalled = true; return true; },
+            Sleep = _ => { },
+            TaskWait = TimeSpan.FromMilliseconds(50),
+        });
+
+        Assert.Equal(0, code);
+        Assert.Equal(1, task.StartCalls);
+        Assert.False(directCalled);
+        Assert.False(promptCalled);
+    }
+
+    [Fact]
+    public void EnsureAgentLazilyRegistersTaskOnHiddenDesktopWhenMissing()
+    {
+        var pipeUp = false;
+        var task = new FakeOnDemandTask { OnStart = () => pipeUp = true };
+        var code = OnDemandLaunch.EnsureAgentCore(Exe, "test-pipe", 60, new OnDemandLaunch.EnsureHooks
+        {
+            Task = task,
+            CurrentDesktop = () => @"WinSta0\exebox-TEST",
+            PipeExists = _ => pipeUp,
+            IsMutexRunning = () => false,
+            DirectLaunch = (_, _) => throw new InvalidOperationException("Must not direct-launch on hidden desktop"),
+            Sleep = _ => { },
+        });
+
+        Assert.Equal(0, code);
+        Assert.Equal(1, task.RegisterCalls);
+        Assert.Equal(1, task.StartCalls);
+    }
+
+    [Fact]
+    public void EnsureAgentFallsBackToToastPromptOnHiddenDesktopWhenTaskUnavailable()
+    {
+        var pipeUp = false;
+        var directCalled = false;
+        var promptWaitArg = 0;
+        var stderr = new StringWriter();
+        var task = new FakeOnDemandTask { AllowRegister = false, Error = "denied" };
+
+        var code = OnDemandLaunch.EnsureAgentCore(Exe, "test-pipe", 60, new OnDemandLaunch.EnsureHooks
+        {
+            Task = task,
+            CurrentDesktop = () => @"WinSta0\exebox-TEST",
+            PipeExists = _ => pipeUp,
+            IsMutexRunning = () => false,
+            DirectLaunch = (_, _) => { directCalled = true; return true; },
+            PromptLaunch = seconds => { promptWaitArg = seconds; pipeUp = true; return true; },
+            Stderr = stderr,
+            Sleep = _ => { },
+            PromptWaitOverride = TimeSpan.FromMilliseconds(50),
+        });
+
+        Assert.Equal(0, code);
+        Assert.False(directCalled);
+        Assert.Equal(120, promptWaitArg);
+        Assert.Contains(@"WinSta0\Default", stderr.ToString());
+    }
+
+    [Fact]
+    public void EnsureAgentFailsFastOnHiddenDesktopWhenToastUnavailable()
+    {
+        var directCalled = false;
+        var stderr = new StringWriter();
+        var task = new FakeOnDemandTask { AllowRegister = false };
+
+        var code = OnDemandLaunch.EnsureAgentCore(Exe, "test-pipe", 60, new OnDemandLaunch.EnsureHooks
+        {
+            Task = task,
+            CurrentDesktop = () => @"WinSta0\exebox-TEST",
+            PipeExists = _ => false,
+            IsMutexRunning = () => false,
+            DirectLaunch = (_, _) => { directCalled = true; return true; },
+            PromptLaunch = _ => false,
+            Stderr = stderr,
+            Sleep = _ => { },
+        });
+
+        Assert.Equal(1, code);
+        Assert.False(directCalled);
+        Assert.Contains("exebox-TEST", stderr.ToString());
+    }
+
+    [Fact]
+    public void EnsureAgentFallsBackToToastWhenTaskStartsWithoutOpeningPipe()
+    {
+        var pipeUp = false;
+        var promptCalled = false;
+        var task = new FakeOnDemandTask { RegisteredExe = Exe };
+
+        var code = OnDemandLaunch.EnsureAgentCore(Exe, "test-pipe", 60, new OnDemandLaunch.EnsureHooks
+        {
+            Task = task,
+            CurrentDesktop = () => @"WinSta0\exebox-TEST",
+            PipeExists = _ => pipeUp,
+            IsMutexRunning = () => false,
+            DirectLaunch = (_, _) => throw new InvalidOperationException("Must not direct-launch on hidden desktop"),
+            PromptLaunch = _ => { promptCalled = true; pipeUp = true; return true; },
+            Stderr = new StringWriter(),
+            Sleep = ms => Thread.Sleep(1),
+            TaskWait = TimeSpan.FromMilliseconds(10),
+            PromptWaitOverride = TimeSpan.FromMilliseconds(50),
+        });
+
+        Assert.Equal(0, code);
+        Assert.Equal(1, task.StartCalls);
+        Assert.True(promptCalled);
+    }
+
+    [Fact]
+    public void EnsureAgentUsesDirectLaunchOnDefaultDesktopWhenTaskAbsent()
+    {
+        var pipeUp = false;
+        var directArgs = "";
+        var task = new FakeOnDemandTask();
+
+        var code = OnDemandLaunch.EnsureAgentCore(Exe, "test-pipe", 60, new OnDemandLaunch.EnsureHooks
+        {
+            Task = task,
+            CurrentDesktop = () => SessionDesktop.InteractiveDefault,
+            PipeExists = _ => pipeUp,
+            IsMutexRunning = () => false,
+            DirectLaunch = (_, args) => { directArgs = args; pipeUp = true; return true; },
+            Sleep = _ => { },
+        });
+
+        Assert.Equal(0, code);
+        Assert.Equal(0, task.RegisterCalls);
+        Assert.Equal("--background", directArgs);
+    }
+
+    [Fact]
+    public async Task InstanceControlPipeRoundTripsRequestsAndYieldFlag()
+    {
+        var pipeName = "bwssh-ctrl-test-" + Guid.NewGuid().ToString("N");
+        ControlRequest? received = null;
+        await using var server = new InstanceControlPipe(req =>
+        {
+            received = req;
+            var yield = req.Command == "show" && SessionDesktop.IsInteractiveDefault(req.CallerDesktop);
+            return new ControlResponse { Ok = true, Desktop = @"WinSta0\exebox-1", Pid = 4242, Yielding = yield };
+        }, pipeName);
+        server.Start();
+
+        var toastReply = InstanceControlPipe.TrySend(
+            new ControlRequest { Command = "toast", Action = "unlock", Id = "7", CallerDesktop = SessionDesktop.InteractiveDefault },
+            TimeSpan.FromSeconds(2),
+            pipeName);
+        Assert.NotNull(toastReply);
+        Assert.True(toastReply.Ok);
+        Assert.False(toastReply.Yielding);
+        Assert.Equal("unlock", received?.Action);
+        Assert.Equal("7", received?.Id);
+
+        var showReply = InstanceControlPipe.TrySend(
+            new ControlRequest { Command = "show", CallerDesktop = SessionDesktop.InteractiveDefault },
+            TimeSpan.FromSeconds(2),
+            pipeName);
+        Assert.NotNull(showReply);
+        Assert.True(showReply.Ok);
+        Assert.True(showReply.Yielding);
+        Assert.Equal(4242, showReply.Pid);
+
+        await server.StopAsync();
+        Assert.Null(InstanceControlPipe.TrySend(
+            new ControlRequest { Command = "show" },
+            TimeSpan.FromMilliseconds(120),
+            pipeName));
+    }
+
+    [Theory]
+    [InlineData(@"WinSta0\Default", true)]
+    [InlineData(@"winsta0\default", true)]
+    [InlineData(@"WinSta0\exebox-ABC", false)]
+    [InlineData(@"Service-0x0-3e7$\Default", false)]
+    [InlineData("", false)]
+    [InlineData(null, false)]
+    public void SessionDesktopClassifiesDefaultDesktop(string? name, bool expected)
+    {
+        Assert.Equal(expected, SessionDesktop.IsInteractiveDefault(name));
+    }
+
+    private sealed class FakeOnDemandTask : IOnDemandTask
+    {
+        public string? RegisteredExe { get; set; }
+        public bool AllowRegister { get; set; } = true;
+        public bool AllowStart { get; set; } = true;
+        public string? Error { get; set; }
+        public Action? OnStart { get; set; }
+        public int RegisterCalls { get; private set; }
+        public int StartCalls { get; private set; }
+        public int DeleteCalls { get; private set; }
+
+        public bool IsRegisteredFor(string exePath) =>
+            RegisteredExe != null && string.Equals(RegisteredExe, exePath, StringComparison.OrdinalIgnoreCase);
+
+        public bool TryRegister(string exePath, out string? error)
+        {
+            RegisterCalls++;
+            if (!AllowRegister)
+            {
+                error = Error ?? "register failed";
+                return false;
+            }
+            RegisteredExe = exePath;
+            error = null;
+            return true;
+        }
+
+        public bool TryStart(out string? error)
+        {
+            StartCalls++;
+            if (!AllowStart || RegisteredExe == null)
+            {
+                error = Error ?? "start failed";
+                return false;
+            }
+            OnStart?.Invoke();
+            error = null;
+            return true;
+        }
+
+        public bool TryDelete()
+        {
+            DeleteCalls++;
+            RegisteredExe = null;
+            return true;
+        }
     }
 }

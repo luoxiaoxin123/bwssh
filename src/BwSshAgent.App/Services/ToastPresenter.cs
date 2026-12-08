@@ -18,11 +18,18 @@ public sealed class ToastPresenter : IApprovalPresenter
     private readonly AppHost _host;
     private readonly Dictionary<string, ApprovalWindow> _windows = [];
     private bool _registered;
+    private volatile bool _invoked;
 
     public ToastPresenter(AppHost host)
     {
         _host = host;
     }
+
+    public static Uri IconUri => new(Path.Combine(AppContext.BaseDirectory, "Assets", "app.png"));
+
+    public bool IsRegistered => _registered;
+
+    public bool HasReceivedInvocation => _invoked;
 
     public void Register()
     {
@@ -30,8 +37,7 @@ public sealed class ToastPresenter : IApprovalPresenter
         {
             var manager = AppNotificationManager.Default;
             manager.NotificationInvoked += OnInvoked;
-            var icon = new Uri(Path.Combine(AppContext.BaseDirectory, "Assets", "app.png"));
-            manager.Register("bwssh", icon);
+            manager.Register("bwssh", IconUri);
             _registered = true;
             _ = manager.RemoveAllAsync();
         }
@@ -39,6 +45,79 @@ public sealed class ToastPresenter : IApprovalPresenter
         {
             Log.Error("Toast registration failed", ex);
         }
+    }
+
+    /// <summary>
+    /// Shown by <c>bwssh --ensure-agent</c> when running on a non-default desktop (e.g. an isolated agent
+    /// runner) and the on-demand scheduled task is unavailable: clicking it lets Windows DCOM cold-start
+    /// bwssh directly on <c>WinSta0\Default</c> outside the caller's hidden desktop and Job Object.
+    /// </summary>
+    public static bool TryShowLaunchPrompt(int waitSeconds)
+    {
+        var registered = false;
+        try
+        {
+            WinRT.ComWrappersSupport.InitializeComWrappers();
+            var manager = AppNotificationManager.Default;
+            manager.Register("bwssh", IconUri);
+            registered = true;
+            if (manager.Setting != AppNotificationSetting.Enabled)
+            {
+                Log.Warn($"On-demand launch toast skipped (setting={manager.Setting})");
+                return false;
+            }
+            var hasHello = new HelloProtector().IsEnrolled;
+            var builder = new AppNotificationBuilder()
+                .AddArgument("action", "start-unlock")
+                .AddArgument("id", "launch")
+                .SetTag("launch")
+                .SetGroup("launch")
+                .AddText(L.T("SSH 请求启动 bwssh", "SSH requested starting bwssh"))
+                .AddText(L.T("当前终端位于隔离桌面，点击下方按钮在桌面启动 bwssh 后 SSH 将自动继续。",
+                    "This terminal runs on an isolated desktop. Click below to start bwssh on your desktop and SSH will continue."))
+                .AddButton(new AppNotificationButton(hasHello
+                        ? L.T("启动并用 Windows Hello 解锁", "Start and unlock with Hello")
+                        : L.T("启动并解锁", "Start and unlock"))
+                    .AddArgument("action", "start-unlock")
+                    .AddArgument("id", "launch")
+                    .SetButtonStyle(AppNotificationButtonStyle.Success))
+                .AddButton(new AppNotificationButton(L.T("仅启动", "Start only"))
+                    .AddArgument("action", "start")
+                    .AddArgument("id", "launch"));
+            builder.SetScenario(AppNotificationBuilder.IsUrgentScenarioSupported()
+                ? AppNotificationScenario.Urgent
+                : AppNotificationScenario.Reminder);
+            var notification = builder.BuildNotification();
+            notification.Expiration = DateTimeOffset.Now.AddSeconds(waitSeconds);
+            manager.Show(notification);
+            Log.Info($"Displayed on-demand launch toast (expires in {waitSeconds}s)");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Error("Showing on-demand launch toast failed", ex);
+            return false;
+        }
+        finally
+        {
+            if (registered)
+            {
+                try
+                {
+                    AppNotificationManager.Default.Unregister();
+                }
+                catch (Exception)
+                {
+                }
+            }
+        }
+    }
+
+    public static (string? Action, string Id) ExtractAction(AppNotificationActivatedEventArgs args)
+    {
+        args.Arguments.TryGetValue("action", out var action);
+        args.Arguments.TryGetValue("id", out var id);
+        return (action, id ?? "");
     }
 
     public void ShowUpdate(ReleaseUpdate update)
@@ -251,8 +330,13 @@ public sealed class ToastPresenter : IApprovalPresenter
 
     private void OnInvoked(AppNotificationManager sender, AppNotificationActivatedEventArgs args)
     {
-        args.Arguments.TryGetValue("action", out var action);
-        args.Arguments.TryGetValue("id", out var id);
+        _invoked = true;
+        var (action, id) = ExtractAction(args);
+        HandleAction(action, id);
+    }
+
+    public void HandleAction(string? action, string? id)
+    {
         id ??= "";
         switch (action)
         {
@@ -270,6 +354,11 @@ public sealed class ToastPresenter : IApprovalPresenter
                 break;
             case "unlock":
                 _host.Agent.MarkUnlockRequested(id);
+                _ = UnlockFromPromptAsync();
+                break;
+            case "start":
+                break;
+            case "start-unlock":
                 _ = UnlockFromPromptAsync();
                 break;
             default:
@@ -295,6 +384,10 @@ public sealed class ToastPresenter : IApprovalPresenter
             catch (UnlockException ex)
             {
                 Log.Warn("Hello unlock from prompt failed: " + ex.Message);
+            }
+            catch (Exception ex)
+            {
+                Log.Error("Unexpected Hello unlock failure", ex);
             }
         }
         _host.Dispatcher.TryEnqueue(() => _host.ShowMainWindow());

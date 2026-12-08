@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using BwSshAgent.Core.Native;
 
 namespace BwSshAgent.Core.Settings;
 
@@ -17,15 +18,22 @@ public sealed class OnDemandLaunch
     private const string ShimMarker = "# Managed by bwssh";
     private static readonly string[] ShimTools = ["ssh", "scp", "sftp", "ssh-add"];
 
-    public OnDemandLaunch(string? home = null)
+    private readonly IOnDemandTask _task;
+
+    public OnDemandLaunch(string? home = null, IOnDemandTask? task = null)
     {
+        var isolatedHome = home != null;
         home ??= Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         SshConfigPath = Path.Combine(home, ".ssh", "config");
         BinDir = Path.Combine(home, "bin");
+        _task = task ?? (isolatedHome ? NullOnDemandTask.Instance : WindowsOnDemandTask.Instance);
     }
 
     public string SshConfigPath { get; }
     public string BinDir { get; }
+    public string? LastTaskError { get; private set; }
+
+    public bool IsTaskRegisteredFor(string exePath) => _task.IsRegisteredFor(exePath);
 
     /// <summary>The Windows OpenSSH folder the Git Bash scripts forward to. Overridable for tests.</summary>
     public string WindowsOpenSshDir { get; init; } = Path.Combine(Environment.SystemDirectory, "OpenSSH");
@@ -54,6 +62,7 @@ public sealed class OnDemandLaunch
             }
             File.WriteAllText(path, ShimScript(tool), new UTF8Encoding(false));
         }
+        LastTaskError = _task.TryRegister(exePath, out var taskError) ? null : taskError;
         return skipped;
     }
 
@@ -73,15 +82,25 @@ public sealed class OnDemandLaunch
                 File.Delete(path);
             }
         }
+        _task.TryDelete();
+        LastTaskError = null;
     }
 
-    /// <summary>Keeps the exe path in ~/.ssh/config current when the app is moved or updated.</summary>
+    /// <summary>Keeps the exe path in ~/.ssh/config and the trigger-less launch task current when the app is moved or updated.</summary>
     public void RefreshPath(string exePath)
     {
         var (text, _) = ReadConfig();
-        if (text.Contains(BeginMarker, StringComparison.Ordinal) && !text.Contains(MatchLine(exePath), StringComparison.Ordinal))
+        if (!text.Contains(BeginMarker, StringComparison.Ordinal))
+        {
+            return;
+        }
+        if (!text.Contains(MatchLine(exePath), StringComparison.Ordinal))
         {
             WriteConfigBlock(exePath, backup: false);
+        }
+        if (!_task.IsRegisteredFor(exePath))
+        {
+            LastTaskError = _task.TryRegister(exePath, out var taskError) ? null : taskError;
         }
     }
 
@@ -176,32 +195,124 @@ public sealed class OnDemandLaunch
 
     /// <summary>
     /// Entry point of <c>bwssh.exe --ensure-agent</c>, run by ssh before it connects: returns at once when the agent
-    /// pipe exists, otherwise starts bwssh in the tray and waits until the pipe is listening.
+    /// pipe exists, otherwise starts bwssh in the interactive desktop session (via the trigger-less scheduled task
+    /// when available, direct detached launch on <c>WinSta0\Default</c>, or a DCOM-activating Toast prompt on hidden
+    /// desktops) and waits until the pipe is listening.
     /// </summary>
-    public static int EnsureAgent(string exePath, string pipeName, string appMutexName)
+    public static int EnsureAgent(string exePath, string pipeName, string appMutexName, int timeoutSeconds = 60, Func<int, bool>? promptLaunch = null)
     {
-        if (PipeExists(pipeName))
+        var hooks = new EnsureHooks
+        {
+            Task = WindowsOnDemandTask.Instance,
+            CurrentDesktop = SessionDesktop.Current,
+            PipeExists = PipeExists,
+            IsMutexRunning = () =>
+            {
+                var exists = Mutex.TryOpenExisting(appMutexName, out var mutex);
+                mutex?.Dispose();
+                return exists;
+            },
+            DirectLaunch = SessionDesktop.TryLaunchDetached,
+            PromptLaunch = promptLaunch,
+        };
+        return EnsureAgentCore(exePath, pipeName, timeoutSeconds, hooks);
+    }
+
+    internal sealed class EnsureHooks
+    {
+        public required IOnDemandTask Task { get; init; }
+        public required Func<string> CurrentDesktop { get; init; }
+        public required Func<string, bool> PipeExists { get; init; }
+        public required Func<bool> IsMutexRunning { get; init; }
+        public required Func<string, string, bool> DirectLaunch { get; init; }
+        public Func<int, bool>? PromptLaunch { get; init; }
+        public TextWriter Stderr { get; init; } = Console.Error;
+        public Action<int> Sleep { get; init; } = Thread.Sleep;
+        public TimeSpan RunningWait { get; init; } = TimeSpan.FromSeconds(3);
+        public TimeSpan TaskWait { get; init; } = TimeSpan.FromSeconds(15);
+        public TimeSpan LaunchWait { get; init; } = TimeSpan.FromSeconds(20);
+        public TimeSpan? PromptWaitOverride { get; init; }
+        public int PollIntervalMs { get; init; } = 50;
+    }
+
+    internal static int EnsureAgentCore(string exePath, string pipeName, int timeoutSeconds, EnsureHooks hooks)
+    {
+        if (hooks.PipeExists(pipeName))
         {
             return 0;
         }
-        var running = Mutex.TryOpenExisting(appMutexName, out var mutex);
-        mutex?.Dispose();
-        if (!running)
+        if (hooks.IsMutexRunning())
         {
-            // Shell execute, so the long-lived app doesn't inherit ssh's stdio handles: a caller that reads ssh's
-            // output until EOF (an agent's shell tool, a pipeline) would otherwise hang until bwssh exits.
-            Process.Start(new ProcessStartInfo(exePath, "--background") { UseShellExecute = true })?.Dispose();
+            return WaitForPipe(pipeName, hooks.RunningWait, hooks) ? 0 : 1;
         }
-        var deadline = Stopwatch.StartNew();
-        while (deadline.Elapsed < TimeSpan.FromSeconds(running ? 3 : 20))
+
+        var desktop = hooks.CurrentDesktop();
+        var onDefaultDesktop = SessionDesktop.IsInteractiveDefault(desktop);
+
+        var taskLaunched = false;
+        if (hooks.Task.IsRegisteredFor(exePath))
         {
-            Thread.Sleep(50);
-            if (PipeExists(pipeName))
+            taskLaunched = hooks.Task.TryStart(out _);
+        }
+        else if (!onDefaultDesktop && hooks.Task.TryRegister(exePath, out _))
+        {
+            // Seamless upgrade path when ~/.ssh/config was enabled before the scheduled task existed.
+            taskLaunched = hooks.Task.TryStart(out _);
+        }
+
+        if (taskLaunched)
+        {
+            if (WaitForPipe(pipeName, hooks.TaskWait, hooks))
             {
                 return 0;
             }
+            Log.Warn("On-demand scheduled task started, but bwssh agent pipe did not open in time.");
+            if (hooks.IsMutexRunning())
+            {
+                return 1;
+            }
         }
+
+        if (onDefaultDesktop)
+        {
+            if (!hooks.DirectLaunch(exePath, "--background"))
+            {
+                return 1;
+            }
+            return WaitForPipe(pipeName, hooks.LaunchWait, hooks) ? 0 : 1;
+        }
+
+        // Never spawn a GUI instance directly inside a hidden desktop (e.g. WinSta0\exebox-*): its tray icon and
+        // windows are invisible, DCOM toast callbacks miss it, and it hijacks the session-wide single-instance key.
+        var waitSeconds = Math.Clamp(Math.Max(timeoutSeconds, 120), 30, 300);
+        Log.Warn($"Skipping direct UI launch on non-default desktop '{desktop}' because the on-demand scheduled task was unavailable.");
+        if (hooks.PromptLaunch != null && hooks.PromptLaunch(waitSeconds))
+        {
+            hooks.Stderr.WriteLine($"bwssh: waiting up to {waitSeconds}s for bwssh to start on {SessionDesktop.InteractiveDefault} (click the notification or open bwssh).");
+            var promptWait = hooks.PromptWaitOverride ?? TimeSpan.FromSeconds(waitSeconds);
+            return WaitForPipe(pipeName, promptWait, hooks) ? 0 : 1;
+        }
+
+        hooks.Stderr.WriteLine($"bwssh: terminal runs on isolated desktop ({desktop}); start bwssh from the desktop or Start menu and retry.");
         return 1;
+    }
+
+    private static bool WaitForPipe(string pipeName, TimeSpan timeout, EnsureHooks hooks)
+    {
+        if (hooks.PipeExists(pipeName))
+        {
+            return true;
+        }
+        var deadline = Stopwatch.StartNew();
+        while (deadline.Elapsed < timeout)
+        {
+            hooks.Sleep(hooks.PollIntervalMs);
+            if (hooks.PipeExists(pipeName))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>True when a server has created the pipe; unlike opening it, this doesn't use up a pipe instance.</summary>
