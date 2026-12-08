@@ -216,7 +216,7 @@ Windows 版在 GitHub 上发布新的 Release 时，[workflow](.github/workflows
 
 ```sh
 swift test --package-path macos
-python3 macos/package.py --arch arm64 --version 1.0.6
+python3 macos/package.py --arch arm64 --version 0.4.0
 # Intel Mac 将 arm64 换成 x86_64
 ```
 

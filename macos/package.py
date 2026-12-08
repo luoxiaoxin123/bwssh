@@ -11,7 +11,7 @@ import subprocess
 root = pathlib.Path(__file__).resolve().parent
 parser = argparse.ArgumentParser()
 parser.add_argument("--arch", choices=["arm64", "x86_64"], default=platform.machine())
-parser.add_argument("--version", default="1.0.6")
+parser.add_argument("--version", default="0.0.0")
 parser.add_argument("--configuration", choices=["release", "debug"], default="release")
 parser.add_argument("--skip-dmg", action="store_true")
 args = parser.parse_args()

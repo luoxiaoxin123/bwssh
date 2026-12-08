@@ -32,6 +32,7 @@ public sealed class AppHost
         Audit = new AuditLog();
         Agent = new AgentService(Session, () => Settings, Audit);
         Pipe = new AgentPipeServer(Agent, Settings.PipeName);
+        OnDemand = new OnDemandLaunch();
         Toasts = new ToastPresenter(this);
         Tray = new TrayIcon(this);
         _controlPipe = new InstanceControlPipe(HandleControlRequest);
@@ -47,6 +48,7 @@ public sealed class AppHost
     public AuditLog Audit { get; }
     public AgentService Agent { get; }
     public AgentPipeServer Pipe { get; }
+    public OnDemandLaunch OnDemand { get; }
     public ToastPresenter Toasts { get; }
     public TrayIcon Tray { get; }
     public ReleaseUpdate? AvailableUpdate { get; private set; }
@@ -97,7 +99,7 @@ public sealed class AppHost
         }
         try
         {
-            new OnDemandLaunch().RefreshPath(Environment.ProcessPath!);
+            OnDemand.RefreshPath(Environment.ProcessPath!);
         }
         catch (Exception ex)
         {

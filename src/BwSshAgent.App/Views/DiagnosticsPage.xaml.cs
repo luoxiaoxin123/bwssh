@@ -17,10 +17,10 @@ public sealed partial class DiagnosticsPage : Page, IRefreshable
     private static readonly string SystemSsh = Path.Combine(Environment.SystemDirectory, "OpenSSH", "ssh.exe");
     private static readonly string SystemSshAdd = Path.Combine(Environment.SystemDirectory, "OpenSSH", "ssh-add.exe");
 
-    private readonly OnDemandLaunch _onDemand = new();
     private IReadOnlyList<string> _skippedShims = [];
     private MainWindow? _window;
     private AppHost Host => _window!.Host;
+    private OnDemandLaunch OnDemand => Host.OnDemand;
 
     public DiagnosticsPage()
     {
@@ -59,12 +59,12 @@ public sealed partial class DiagnosticsPage : Page, IRefreshable
         IReadOnlyList<string> shims;
         try
         {
-            configured = _onDemand.IsConfigured;
-            shims = _onDemand.InstalledShims;
+            configured = OnDemand.IsConfigured;
+            shims = OnDemand.InstalledShims;
         }
         catch (Exception ex)
         {
-            OnDemandStatus.Text = L.T($"❌ 无法读取 {_onDemand.SshConfigPath}：{ex.Message}", $"❌ Could not read {_onDemand.SshConfigPath}: {ex.Message}");
+            OnDemandStatus.Text = L.T($"❌ 无法读取 {OnDemand.SshConfigPath}：{ex.Message}", $"❌ Could not read {OnDemand.SshConfigPath}: {ex.Message}");
             return;
         }
         OnDemandEnableButton.Visibility = configured ? Visibility.Collapsed : Visibility.Visible;
@@ -72,31 +72,31 @@ public sealed partial class DiagnosticsPage : Page, IRefreshable
         if (!configured)
         {
             OnDemandStatus.Text = L.T(
-                $"未设置。一键设置会在 {_onDemand.SshConfigPath} 开头加入一段 Match exec 规则（原文件备份为 config.bwssh.bak），并在 {_onDemand.BinDir} 中放入 ssh、scp、sftp、ssh-add 脚本，让 Git Bash 改用系统 OpenSSH（Git 自带的 ssh 无法连接本 agent）。",
-                $"Not set up. Setting up adds a Match exec rule at the top of {_onDemand.SshConfigPath} (the old file is backed up to config.bwssh.bak) and puts ssh, scp, sftp and ssh-add scripts in {_onDemand.BinDir} so Git Bash uses the Windows OpenSSH client (Git's bundled ssh cannot reach this agent).");
+                $"未设置。一键设置会在 {OnDemand.SshConfigPath} 开头加入一段 Match exec 规则（原文件备份为 config.bwssh.bak），并在 {OnDemand.BinDir} 中放入 ssh、scp、sftp、ssh-add 脚本，让 Git Bash 改用系统 OpenSSH（Git 自带的 ssh 无法连接本 agent）。",
+                $"Not set up. Setting up adds a Match exec rule at the top of {OnDemand.SshConfigPath} (the old file is backed up to config.bwssh.bak) and puts ssh, scp, sftp and ssh-add scripts in {OnDemand.BinDir} so Git Bash uses the Windows OpenSSH client (Git's bundled ssh cannot reach this agent).");
             return;
         }
         var lines = new List<string>
         {
-            L.T($"✅ 已设置：{_onDemand.SshConfigPath} 中已加入按需启动规则。", $"✅ Set up: {_onDemand.SshConfigPath} has the start-on-demand rule."),
+            L.T($"✅ 已设置：{OnDemand.SshConfigPath} 中已加入按需启动规则。", $"✅ Set up: {OnDemand.SshConfigPath} has the start-on-demand rule."),
         };
         var exePath = Environment.ProcessPath;
-        if (!string.IsNullOrEmpty(exePath) && _onDemand.IsTaskRegisteredFor(exePath))
+        if (!string.IsNullOrEmpty(exePath) && OnDemand.IsTaskRegisteredFor(exePath))
         {
             lines.Add(L.T("✅ 已注册无触发器按需启动任务（不开机自启，支持在隔离终端/Agent 中自动拉起到桌面）。", "✅ Trigger-less on-demand task registered (does not start at sign-in; auto-launches on your desktop from isolated agent terminals)."));
         }
         else
         {
-            var detail = string.IsNullOrEmpty(_onDemand.LastTaskError) ? "" : $" ({_onDemand.LastTaskError})";
+            var detail = string.IsNullOrEmpty(OnDemand.LastTaskError) ? "" : $" ({OnDemand.LastTaskError})";
             lines.Add(L.T($"⚠ 未注册按需启动计划任务{detail}；普通终端仍可直接自动拉起，隔离终端/Agent 首次冷启动将弹出系统通知引导启动。", $"⚠ On-demand scheduled task is not registered{detail}; normal terminals still auto-launch directly, and isolated agent terminals will show a notification to start bwssh."));
         }
         if (shims.Count > 0)
         {
-            lines.Add(L.T($"✅ Git Bash 中的 {string.Join("、", shims)} 会使用系统 OpenSSH（{_onDemand.BinDir}）。", $"✅ In Git Bash, {string.Join(", ", shims)} use the Windows OpenSSH client ({_onDemand.BinDir})."));
+            lines.Add(L.T($"✅ Git Bash 中的 {string.Join("、", shims)} 会使用系统 OpenSSH（{OnDemand.BinDir}）。", $"✅ In Git Bash, {string.Join(", ", shims)} use the Windows OpenSSH client ({OnDemand.BinDir})."));
         }
         if (_skippedShims.Count > 0)
         {
-            lines.Add(L.T($"⚠ {_onDemand.BinDir} 中已有同名文件，没有覆盖：{string.Join("、", _skippedShims)}。", $"⚠ {_onDemand.BinDir} already has files with these names, left untouched: {string.Join(", ", _skippedShims)}."));
+            lines.Add(L.T($"⚠ {OnDemand.BinDir} 中已有同名文件，没有覆盖：{string.Join("、", _skippedShims)}。", $"⚠ {OnDemand.BinDir} already has files with these names, left untouched: {string.Join(", ", _skippedShims)}."));
         }
         lines.Add(L.T("注意：ssh-add 和 Git 的 SSH 提交签名不读取 ssh 配置，不会自动启动 bwssh。", "Note: ssh-add and Git SSH commit signing don't read the ssh config, so they don't start bwssh."));
         OnDemandStatus.Text = string.Join("\n", lines);
@@ -106,7 +106,7 @@ public sealed partial class DiagnosticsPage : Page, IRefreshable
     {
         try
         {
-            _skippedShims = _onDemand.Enable(Environment.ProcessPath!);
+            _skippedShims = OnDemand.Enable(Environment.ProcessPath!);
             Log.Info("Start on demand set up");
         }
         catch (Exception ex)
@@ -122,7 +122,7 @@ public sealed partial class DiagnosticsPage : Page, IRefreshable
     {
         try
         {
-            _onDemand.Disable();
+            OnDemand.Disable();
             _skippedShims = [];
             Log.Info("Start on demand removed");
         }
