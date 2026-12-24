@@ -39,6 +39,8 @@ public sealed partial class LoginPage : Page
             ServerUrlBox.Text = account.BaseUrl ?? "";
             IdentityUrlBox.Text = account.IdentityUrl ?? "";
             ApiUrlBox.Text = account.ApiUrl ?? "";
+            ClientCertificateBox.Text = account.ClientCertificateThumbprint ?? "";
+            AutomaticClientCertificateBox.IsChecked = account.UseAutomaticClientCertificate;
             EmailBox.Text = account.Email;
             MethodBox.SelectedIndex = account.ApiClientId != null ? 1 : 0;
             ClientIdBox.Text = account.ApiClientId ?? "";
@@ -51,6 +53,64 @@ public sealed partial class LoginPage : Page
 
     private void OnServerChanged(object sender, SelectionChangedEventArgs e) =>
         SelfHostedPanel.Visibility = ServerBox.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
+
+    private async void OnChooseClientCertificate(object sender, RoutedEventArgs e)
+    {
+        IReadOnlyList<ClientCertificateInfo> certificates;
+        try
+        {
+            certificates = ClientCertificateStore.List();
+        }
+        catch (BitwardenApiException ex)
+        {
+            ShowError(ex.Message);
+            return;
+        }
+        if (certificates.Count == 0)
+        {
+            ShowError(L.T("当前用户的个人证书库中没有可用的客户端证书。",
+                "No eligible client certificates were found in Current User → Personal."));
+            return;
+        }
+
+        var list = new ListView
+        {
+            SelectionMode = ListViewSelectionMode.Single,
+            MaxHeight = 340,
+        };
+        foreach (var certificate in certificates)
+        {
+            var details = new StackPanel { Spacing = 3, Margin = new Thickness(0, 6, 0, 6) };
+            details.Children.Add(new TextBlock { Text = certificate.Subject, TextWrapping = TextWrapping.Wrap });
+            details.Children.Add(new TextBlock
+            {
+                Text = L.T($"签发者 {certificate.Issuer} · 到期 {certificate.Expires:d}",
+                    $"Issuer {certificate.Issuer} · Expires {certificate.Expires:d}"),
+                TextWrapping = TextWrapping.Wrap,
+            });
+            details.Children.Add(new TextBlock { Text = certificate.Thumbprint, TextWrapping = TextWrapping.Wrap });
+            list.Items.Add(new ListViewItem { Content = details, Tag = certificate.Thumbprint });
+        }
+        list.SelectedItem = list.Items.OfType<ListViewItem>().FirstOrDefault(item =>
+            string.Equals((string)item.Tag, ClientCertificateBox.Text.Trim(), StringComparison.OrdinalIgnoreCase));
+
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot,
+            Title = L.T("选择客户端证书", "Choose a client certificate"),
+            Content = list,
+            PrimaryButtonText = L.T("使用此证书", "Use this certificate"),
+            CloseButtonText = L.T("取消", "Cancel"),
+            IsPrimaryButtonEnabled = list.SelectedItem != null,
+        };
+        list.SelectionChanged += (_, _) => dialog.IsPrimaryButtonEnabled = list.SelectedItem != null;
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary && list.SelectedItem is ListViewItem selected)
+        {
+            ClientCertificateBox.Text = (string)selected.Tag;
+            AutomaticClientCertificateBox.IsChecked = false;
+            ErrorBar.IsOpen = false;
+        }
+    }
 
     private void OnMethodChanged(object sender, SelectionChangedEventArgs e)
     {
@@ -70,11 +130,12 @@ public sealed partial class LoginPage : Page
             default:
                 try
                 {
-                    return ServerEnvironment.SelfHosted(ServerUrlBox.Text, IdentityUrlBox.Text, ApiUrlBox.Text);
+                    return ServerEnvironment.SelfHosted(ServerUrlBox.Text, IdentityUrlBox.Text, ApiUrlBox.Text,
+                        ClientCertificateBox.Text, AutomaticClientCertificateBox.IsChecked == true);
                 }
-                catch (ArgumentException)
+                catch (ArgumentException ex)
                 {
-                    ShowError(L.T("请填写有效的服务器地址，例如 https://vault.example.com", "Enter a valid server URL, e.g. https://vault.example.com"));
+                    ShowError(ex.Message);
                     return null;
                 }
         }

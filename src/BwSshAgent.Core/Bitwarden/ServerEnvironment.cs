@@ -9,14 +9,42 @@ public enum ServerKind
 
 public sealed record ServerEnvironment(ServerKind Kind, string? BaseUrl = null, string? CustomIdentityUrl = null, string? CustomApiUrl = null)
 {
+    public string? ClientCertificateThumbprint { get; init; }
+    public bool UseAutomaticClientCertificate { get; init; }
+    internal bool UsesClientCertificate => UseAutomaticClientCertificate || ClientCertificateThumbprint is { Length: > 0 };
+
     public static ServerEnvironment Us { get; } = new(ServerKind.BitwardenUs);
     public static ServerEnvironment Eu { get; } = new(ServerKind.BitwardenEu);
 
-    public static ServerEnvironment SelfHosted(string baseUrl, string? identityUrl = null, string? apiUrl = null)
+    public static ServerEnvironment SelfHosted(string baseUrl, string? identityUrl = null, string? apiUrl = null,
+        string? clientCertificateThumbprint = null, bool useAutomaticClientCertificate = false)
     {
         var normalized = Normalize(baseUrl) ?? throw new ArgumentException(L.T("服务器地址无效。", "Invalid server URL."));
-        return new ServerEnvironment(ServerKind.SelfHosted, normalized, Normalize(identityUrl), Normalize(apiUrl));
+        var env = new ServerEnvironment(ServerKind.SelfHosted, normalized, Normalize(identityUrl), Normalize(apiUrl));
+        var thumbprint = string.IsNullOrWhiteSpace(clientCertificateThumbprint) ? null :
+            string.Concat(clientCertificateThumbprint.Where(c => !char.IsWhiteSpace(c) && c != '\u200e')).ToUpperInvariant();
+        if (thumbprint != null && (thumbprint.Length != 40 || !thumbprint.All(Uri.IsHexDigit)))
+        {
+            throw new ArgumentException(L.T("请输入 Windows 客户端证书的 40 位十六进制指纹。", "Enter the 40-digit hexadecimal Windows client certificate thumbprint."));
+        }
+        env = env with
+        {
+            ClientCertificateThumbprint = thumbprint,
+            UseAutomaticClientCertificate = useAutomaticClientCertificate && thumbprint == null,
+        };
+        if (env.UsesClientCertificate && (!env.UsesHttpsForBitwarden ||
+            (!string.IsNullOrWhiteSpace(identityUrl) && env.CustomIdentityUrl == null) ||
+            (!string.IsNullOrWhiteSpace(apiUrl) && env.CustomApiUrl == null)))
+        {
+            throw new ArgumentException(L.T("使用客户端证书时，Identity 和 API 地址都必须使用 HTTPS。", "Identity and API must both use HTTPS when using a client certificate."));
+        }
+        return env;
     }
+
+    internal bool UsesHttpsForBitwarden => IsHttps(IdentityUrl) && IsHttps(ApiUrl);
+
+    private static bool IsHttps(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps;
 
     public string IdentityUrl => Kind switch
     {

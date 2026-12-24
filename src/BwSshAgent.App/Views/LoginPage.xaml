@@ -25,10 +25,17 @@
                 </ComboBox>
                 <StackPanel x:Name="SelfHostedPanel" Spacing="8" Visibility="Collapsed">
                     <TextBox x:Name="ServerUrlBox" Header="{l:T Zh='服务器地址', En='Server URL'}" PlaceholderText="https://vault.example.com" />
-                    <Expander Header="{l:T Zh='高级：单独指定 Identity / API 地址', En='Advanced: separate Identity / API URLs'}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                    <Expander Header="{l:T Zh='高级服务器设置', En='Advanced server settings'}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
                         <StackPanel Spacing="8">
                             <TextBox x:Name="IdentityUrlBox" Header="{l:T Zh='Identity 地址（可选）', En='Identity URL (optional)'}" PlaceholderText="{l:T Zh='默认：服务器地址/identity', En='Default: server URL/identity'}" />
                             <TextBox x:Name="ApiUrlBox" Header="{l:T Zh='API 地址（可选）', En='API URL (optional)'}" PlaceholderText="{l:T Zh='默认：服务器地址/api', En='Default: server URL/api'}" />
+                            <TextBox x:Name="ClientCertificateBox" Header="{l:T Zh='mTLS 客户端证书指纹', En='mTLS client certificate thumbprint'}"
+                                     PlaceholderText="{l:T Zh='填写此服务器接受的证书指纹', En='Enter the thumbprint of a certificate accepted by this server'}" />
+                            <Button Content="{l:T Zh='从 Windows 选择证书…', En='Choose a Windows certificate…'}" Click="OnChooseClientCertificate" />
+                            <CheckBox x:Name="AutomaticClientCertificateBox"
+                                      Content="{l:T Zh='指纹留空时尝试自动选证', En='Try automatic selection when the thumbprint is blank'}" />
+                            <TextBlock TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                       Text="{l:T Zh='自动选证可能导致 HTTP 403。遇到此错误时，请选择服务器接受的证书或填写其指纹。', En='If automatic selection returns HTTP 403, choose a certificate accepted by the server or enter its thumbprint.'}" />
                         </StackPanel>
                     </Expander>
                 </StackPanel>

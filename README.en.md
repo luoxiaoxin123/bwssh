@@ -87,6 +87,12 @@ The macOS package is not yet notarized by Apple, so macOS may block the first la
 
 The Diagnostics page checks the pipe, conflicting programs, and your Git configuration, and includes a one-click connection test.
 
+#### Self-hosted servers that require mTLS
+
+Import the client certificate and its private key into the Windows Current User → Personal certificate store. In the self-hosted sign-in form, open **Advanced server settings** and click **Choose a Windows certificate** to select the certificate accepted by the endpoint. bwssh fills in its thumbprint, which you can also enter manually. If leaving the thumbprint blank and trying automatic selection returns HTTP 403, choose the certificate explicitly.
+
+Use the final HTTPS URLs for both Identity and API because mTLS requests do not follow redirects. If the server uses a private CA, Windows must also trust that CA. To change the certificate settings for an existing account, go to **Settings → Account → Sign in again**. Sync and token refresh use the saved settings.
+
 ### macOS
 
 1. Open bwssh, choose bitwarden.com, bitwarden.eu, or your self-hosted server, and sign in with your email and master password. Authenticator, email, and YubiKey OTP two-step login and API key sign-in are supported. API key sign-in also needs the master password to decrypt the vault.
