@@ -294,7 +294,7 @@ public sealed partial class SettingsPage : Page, IRefreshable
     {
         if (await Dialogs.ConfirmAsync(XamlRoot, L.T("退出登录？", "Sign out?"), L.T("将删除本地缓存的密码库数据、PIN 和 Windows Hello 设置。", "This deletes the local vault cache, PIN and Windows Hello settings."), L.T("退出登录", "Sign out")))
         {
-            Host.Session.Logout();
+            Host.Logout();
         }
     }
 

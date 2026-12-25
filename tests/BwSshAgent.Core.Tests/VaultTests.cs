@@ -449,4 +449,252 @@ public class LoginFlowTests
         Assert.Equal("https://id.example.org", custom.IdentityUrl);
         Assert.Throws<ArgumentException>(() => ServerEnvironment.SelfHosted("ftp://x"));
     }
+
+    private sealed class AsyncFakeServer(Func<HttpRequestMessage, string, CancellationToken, Task<(HttpStatusCode, string)>> respond) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var body = request.Content == null ? "" : await request.Content.ReadAsStringAsync(cancellationToken);
+            var (status, json) = await respond(request, body, cancellationToken);
+            return new HttpResponseMessage(status) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+        }
+    }
+
+    [Fact]
+    public async Task StaleSyncCannotOverwriteReloggedInAccountOrSnapshot()
+    {
+        TestEnv.ResetAppData();
+        var ct = TestContext.Current.CancellationToken;
+        var fxA = new VaultFixture();
+        using (var keyA = SshKeyFactory.GenerateEd25519())
+        {
+            fxA.AddPersonalKey("key-a", SshKeyFactory.ToOpenSshPem(keyA));
+        }
+        var fxB = new VaultFixture();
+        using (var keyB = SshKeyFactory.GenerateEd25519())
+        {
+            fxB.AddPersonalKey("key-b", SshKeyFactory.ToOpenSshPem(keyB));
+        }
+
+        var oldRefreshEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseOldRefresh = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var server = new AsyncFakeServer(async (req, body, token) =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path == "/identity/accounts/prelogin/password")
+            {
+                return (HttpStatusCode.OK, $$"""{"KdfSettings":{"KdfType":0,"Iterations":{{VaultFixture.Kdf.Iterations}}},"Salt":"{{VaultFixture.Email}}"}""");
+            }
+            if (path == "/identity/connect/token" && body.Contains("grant_type=refresh_token"))
+            {
+                // Intentionally ignore cancellation to simulate a response arriving just as re-login finishes.
+                oldRefreshEntered.TrySetResult();
+                await releaseOldRefresh.Task;
+                return (HttpStatusCode.OK, """{"access_token":"stale-at","expires_in":3600,"refresh_token":"stale-rt"}""");
+            }
+            if (path == "/identity/connect/token")
+            {
+                return (HttpStatusCode.OK, """{"access_token":"new-at","expires_in":3600,"refresh_token":"new-rt"}""");
+            }
+            if (path == "/api/sync")
+            {
+                var auth = req.Headers.Authorization?.Parameter;
+                return auth == "stale-at"
+                    ? (HttpStatusCode.OK, fxA.SyncJson())
+                    : (HttpStatusCode.OK, fxB.SyncJson());
+            }
+            return (HttpStatusCode.NotFound, "{}");
+        });
+
+        var session = new VaultSession();
+        session.Initialize();
+        var envA = ServerEnvironment.SelfHosted("https://vault-a.example.test");
+        var envB = ServerEnvironment.SelfHosted("https://vault-b.example.test");
+        var initialAccount = fxA.Account();
+        initialAccount.Environment = envA;
+        initialAccount.AccessToken = "old-at";
+        initialAccount.AccessTokenExpiry = DateTimeOffset.UtcNow; // force refresh
+        await session.SetLoggedInAsync(initialAccount, VaultSnapshot.FromSyncJson(fxA.SyncJson()), new SymmetricKey(fxA.UserKey.ToBytes()));
+
+        using var manager = new AccountManager(session, new BitwardenApi(server));
+
+        // Start a background sync for account A that blocks during token refresh.
+        var staleSync = manager.SyncAsync(ct);
+        await oldRefreshEntered.Task.WaitAsync(ct);
+
+        // User starts re-login and switches to account B.
+        Assert.True(manager.BeginRelogin());
+        Assert.True(manager.IsSyncPaused);
+        Assert.False(await manager.SyncAsync(ct));
+
+        Assert.IsType<LoginStep.Done>(await manager.LoginWithPasswordAsync(envB, VaultFixture.Email, VaultFixture.Password, ct));
+        manager.EndRelogin();
+        Assert.False(manager.IsSyncPaused);
+        Assert.Equal(fxB.UserId, session.Account!.UserId);
+        Assert.Equal("new-at", session.Account.AccessToken);
+        Assert.Equal("key-b", session.PublicKeys.Single().Name);
+
+        // Now release the stale refresh response from account A.
+        releaseOldRefresh.TrySetResult();
+        Assert.False(await staleSync);
+
+        // Account B's config, tokens, vault cache, and persisted state must remain intact.
+        Assert.Equal(fxB.UserId, session.Account!.UserId);
+        Assert.Equal(envB, session.Account.Environment);
+        Assert.Equal("new-at", session.Account.AccessToken);
+        Assert.Equal("new-rt", session.Account.RefreshToken);
+        Assert.False(session.Account.NeedsReauth);
+        Assert.Equal(fxB.UserId, session.Snapshot!.UserId);
+        Assert.Equal("key-b", session.PublicKeys.Single().Name);
+        Assert.Null(manager.LastSyncError);
+        Assert.Equal(fxB.UserId, AccountStore.LoadAccount()!.UserId);
+        Assert.Equal(fxB.UserId, AccountStore.LoadSnapshot()!.UserId);
+    }
+
+    [Fact]
+    public async Task CancelingReloginCancelsActiveSyncCleanlyAndResumesSync()
+    {
+        TestEnv.ResetAppData();
+        var ct = TestContext.Current.CancellationToken;
+        var fx = new VaultFixture();
+        using (var key = SshKeyFactory.GenerateEd25519())
+        {
+            fx.AddPersonalKey("k", SshKeyFactory.ToOpenSshPem(key));
+        }
+
+        var syncCalls = 0;
+        var firstSyncEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var server = new AsyncFakeServer(async (req, _, token) =>
+        {
+            if (req.RequestUri!.AbsolutePath == "/api/sync")
+            {
+                if (Interlocked.Increment(ref syncCalls) == 1)
+                {
+                    firstSyncEntered.TrySetResult();
+                    await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                }
+                return (HttpStatusCode.OK, fx.SyncJson());
+            }
+            return (HttpStatusCode.NotFound, "{}");
+        });
+
+        var session = new VaultSession();
+        session.Initialize();
+        var account = fx.Account();
+        account.AccessToken = "valid-token";
+        account.AccessTokenExpiry = DateTimeOffset.UtcNow.AddHours(1);
+        await session.SetLoggedInAsync(account, VaultSnapshot.FromSyncJson(fx.SyncJson()), new SymmetricKey(fx.UserKey.ToBytes()));
+
+        using var manager = new AccountManager(session, new BitwardenApi(server));
+
+        var firstSync = manager.SyncAsync(ct);
+        await firstSyncEntered.Task.WaitAsync(ct);
+
+        Assert.True(manager.BeginRelogin());
+        Assert.False(await firstSync);
+        Assert.Null(manager.LastSyncError);
+        Assert.True(manager.IsSyncPaused);
+        Assert.False(await manager.SyncAsync(ct));
+
+        manager.CancelLogin();
+        manager.EndRelogin();
+        Assert.False(manager.IsSyncPaused);
+        Assert.True(await manager.SyncAsync(ct));
+        Assert.Equal(2, syncCalls);
+        Assert.Null(manager.LastSyncError);
+    }
+
+    [Fact]
+    public async Task StaleSyncAndRefreshFailureCannotResurrectLoggedOutAccount()
+    {
+        TestEnv.ResetAppData();
+        var ct = TestContext.Current.CancellationToken;
+        var fx = new VaultFixture();
+        using (var key = SshKeyFactory.GenerateEd25519())
+        {
+            fx.AddPersonalKey("k", SshKeyFactory.ToOpenSshPem(key));
+        }
+
+        var refreshEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRefresh = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var server = new AsyncFakeServer(async (req, body, _) =>
+        {
+            if (req.RequestUri!.AbsolutePath == "/identity/connect/token" && body.Contains("grant_type=refresh_token"))
+            {
+                refreshEntered.TrySetResult();
+                await releaseRefresh.Task;
+                return (HttpStatusCode.BadRequest, """{"error":"invalid_grant"}""");
+            }
+            return (HttpStatusCode.NotFound, "{}");
+        });
+
+        var session = new VaultSession();
+        session.Initialize();
+        var account = fx.Account();
+        account.AccessToken = "expired";
+        account.AccessTokenExpiry = DateTimeOffset.UtcNow;
+        await session.SetLoggedInAsync(account, VaultSnapshot.FromSyncJson(fx.SyncJson()), new SymmetricKey(fx.UserKey.ToBytes()));
+
+        using var manager = new AccountManager(session, new BitwardenApi(server));
+
+        var staleSync = manager.SyncAsync(ct);
+        await refreshEntered.Task.WaitAsync(ct);
+
+        manager.Logout();
+        Assert.Equal(VaultState.LoggedOut, session.State);
+        Assert.Null(session.Account);
+        Assert.Null(session.Snapshot);
+        Assert.Null(AccountStore.LoadAccount());
+        Assert.Null(AccountStore.LoadSnapshot());
+
+        // Stale 400 refresh failure must NOT resurrect account.dat or VaultSession.Account.
+        releaseRefresh.TrySetResult();
+        Assert.False(await staleSync);
+        Assert.Equal(VaultState.LoggedOut, session.State);
+        Assert.Null(session.Account);
+        Assert.Null(session.Snapshot);
+        Assert.Null(AccountStore.LoadAccount());
+        Assert.Null(AccountStore.LoadSnapshot());
+        Assert.Null(manager.LastSyncError);
+    }
+
+    [Fact]
+    public async Task VaultSessionRejectsStaleGenerationUpdatesAfterReloginAndLogout()
+    {
+        TestEnv.ResetAppData();
+        var fxA = new VaultFixture();
+        using (var keyA = SshKeyFactory.GenerateEd25519())
+        {
+            fxA.AddPersonalKey("a", SshKeyFactory.ToOpenSshPem(keyA));
+        }
+        var fxB = new VaultFixture();
+        using (var keyB = SshKeyFactory.GenerateEd25519())
+        {
+            fxB.AddPersonalKey("b", SshKeyFactory.ToOpenSshPem(keyB));
+        }
+
+        var session = new VaultSession();
+        session.Initialize();
+        var snapA = VaultSnapshot.FromSyncJson(fxA.SyncJson());
+        await session.SetLoggedInAsync(fxA.Account(), snapA, new SymmetricKey(fxA.UserKey.ToBytes()));
+        var genA = session.AccountGeneration;
+
+        var snapB = VaultSnapshot.FromSyncJson(fxB.SyncJson());
+        await session.SetLoggedInAsync(fxB.Account(), snapB, new SymmetricKey(fxB.UserKey.ToBytes()));
+        var genB = session.AccountGeneration;
+        Assert.NotEqual(genA, genB);
+
+        Assert.False(session.UpdateAccount(fxA.Account(), genA));
+        Assert.False(session.ApplySnapshot(snapA, genA));
+        Assert.Equal(fxB.UserId, session.Account!.UserId);
+        Assert.Equal(fxB.UserId, session.Snapshot!.UserId);
+
+        session.Logout();
+        Assert.False(session.UpdateAccount(fxB.Account(), genB));
+        Assert.False(session.ApplySnapshot(snapB, genB));
+        Assert.Equal(VaultState.LoggedOut, session.State);
+        Assert.Null(session.Account);
+        Assert.Null(session.Snapshot);
+    }
 }

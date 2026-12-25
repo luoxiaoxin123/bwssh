@@ -49,11 +49,121 @@ public sealed class BitwardenApi : IDisposable
     public const string ClientVersion = "2026.9.1";
     public const string DeviceType = "6"; // WindowsDesktop
 
+    private sealed record ClientCertificateKey(
+        string IdentityUrl,
+        string ApiUrl,
+        string? Thumbprint,
+        bool Automatic)
+    {
+        public static ClientCertificateKey From(ServerEnvironment env) => new(
+            env.IdentityUrl,
+            env.ApiUrl,
+            ServerEnvironment.NormalizeClientCertificateThumbprint(env.ClientCertificateThumbprint),
+            env.UseAutomaticClientCertificate);
+    }
+
+    private sealed class CertificateClientEntry(ClientCertificateKey key, HttpClient client, X509Certificate2? certificate)
+    {
+        private readonly Lock _lock = new();
+        private int _activeRequests;
+        private bool _retired;
+        private bool _disposed;
+
+        public ClientCertificateKey Key { get; } = key;
+        public HttpClient Client { get; } = client;
+        public X509Certificate2? Certificate { get; } = certificate;
+
+        public bool TryAddRef()
+        {
+            lock (_lock)
+            {
+                if (_retired || _disposed)
+                {
+                    return false;
+                }
+                _activeRequests++;
+                return true;
+            }
+        }
+
+        public void AddInitialRef(bool retired = false)
+        {
+            lock (_lock)
+            {
+                _activeRequests = 1;
+                _retired = retired;
+            }
+        }
+
+        public void ReleaseRef()
+        {
+            bool shouldDispose;
+            lock (_lock)
+            {
+                _activeRequests--;
+                shouldDispose = _retired && _activeRequests == 0 && !_disposed;
+                if (shouldDispose)
+                {
+                    _disposed = true;
+                }
+            }
+            if (shouldDispose)
+            {
+                DisposeResources();
+            }
+        }
+
+        public void Retire()
+        {
+            bool shouldDispose;
+            lock (_lock)
+            {
+                _retired = true;
+                shouldDispose = _activeRequests == 0 && !_disposed;
+                if (shouldDispose)
+                {
+                    _disposed = true;
+                }
+            }
+            if (shouldDispose)
+            {
+                DisposeResources();
+            }
+        }
+
+        private void DisposeResources()
+        {
+            Client.Dispose();
+            Certificate?.Dispose();
+        }
+    }
+
+    private readonly struct ClientLease(HttpClient client, CertificateClientEntry? entry = null) : IDisposable
+    {
+        public HttpClient Client { get; } = client;
+
+        public void Dispose() => entry?.ReleaseRef();
+    }
+
     private readonly HttpClient _http;
-    private readonly Dictionary<ServerEnvironment, (HttpClient Client, X509Certificate2? Certificate)> _certificateClients = new();
+    private readonly Func<ServerEnvironment, (HttpMessageHandler Handler, X509Certificate2? Certificate)> _certificateHandlerFactory;
+    private readonly Lock _clientGate = new();
+    private CertificateClientEntry? _certificateClient;
+    private long _certificateEpoch;
     private bool _disposed;
 
-    public BitwardenApi(HttpMessageHandler? handler = null) => _http = CreateClient(handler);
+    public BitwardenApi(HttpMessageHandler? handler = null)
+        : this(handler, CreateCertificateHandler)
+    {
+    }
+
+    internal BitwardenApi(
+        HttpMessageHandler? handler,
+        Func<ServerEnvironment, (HttpMessageHandler Handler, X509Certificate2? Certificate)>? certificateHandlerFactory)
+    {
+        _http = CreateClient(handler);
+        _certificateHandlerFactory = certificateHandlerFactory ?? CreateCertificateHandler;
+    }
 
     private static HttpClient CreateClient(HttpMessageHandler? handler)
     {
@@ -66,55 +176,142 @@ public sealed class BitwardenApi : IDisposable
         return client;
     }
 
-    private HttpClient ClientFor(ServerEnvironment env)
+    private static (HttpMessageHandler Handler, X509Certificate2? Certificate) CreateCertificateHandler(ServerEnvironment env)
+    {
+        var handler = new HttpClientHandler { AllowAutoRedirect = false };
+        X509Certificate2? certificate = null;
+        try
+        {
+            if (env.ClientCertificateThumbprint is { Length: > 0 } thumbprint)
+            {
+                certificate = ClientCertificateStore.Load(thumbprint);
+                handler.ClientCertificates.Add(certificate);
+            }
+            else
+            {
+                handler.ClientCertificateOptions = ClientCertificateOption.Automatic;
+            }
+            return (handler, certificate);
+        }
+        catch
+        {
+            handler.Dispose();
+            certificate?.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Drops any cached mTLS client so subsequent requests reload certificates from the OS store.
+    /// In-flight requests keep using their leased client and dispose it once finished.
+    /// </summary>
+    public void ClearCertificateClients()
+    {
+        CertificateClientEntry? old;
+        lock (_clientGate)
+        {
+            _certificateEpoch++;
+            old = _certificateClient;
+            _certificateClient = null;
+        }
+        old?.Retire();
+    }
+
+    private ClientLease AcquireClient(ServerEnvironment env)
     {
         if (!env.UsesClientCertificate)
         {
-            return _http;
+            CertificateClientEntry? stale = null;
+            lock (_clientGate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                if (_certificateClient != null)
+                {
+                    _certificateEpoch++;
+                    stale = _certificateClient;
+                    _certificateClient = null;
+                }
+            }
+            stale?.Retire();
+            return new ClientLease(_http);
         }
+
         if (env.Kind != ServerKind.SelfHosted || !env.UsesHttpsForBitwarden)
         {
             throw new BitwardenApiException(L.T("客户端证书仅用于自托管 HTTPS 服务。", "Client certificates require self-hosted HTTPS endpoints."));
         }
 
-        lock (_certificateClients)
+        var key = ClientCertificateKey.From(env);
+        long epoch;
+        lock (_clientGate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_certificateClients.TryGetValue(env, out var existing))
+            if (_certificateClient != null && _certificateClient.Key == key && _certificateClient.TryAddRef())
             {
-                return existing.Client;
+                return new ClientLease(_certificateClient.Client, _certificateClient);
             }
+            epoch = _certificateEpoch;
+        }
 
-            var handler = new HttpClientHandler { AllowAutoRedirect = false };
-            X509Certificate2? certificate = null;
-            try
+        var (handler, certificate) = _certificateHandlerFactory(env);
+        HttpClient client;
+        try
+        {
+            client = CreateClient(handler);
+        }
+        catch
+        {
+            handler.Dispose();
+            certificate?.Dispose();
+            throw;
+        }
+
+        var created = new CertificateClientEntry(key, client, certificate);
+        CertificateClientEntry? toRetire = null;
+        CertificateClientEntry? active = null;
+        var disposed = false;
+
+        lock (_clientGate)
+        {
+            if (_disposed)
             {
-                if (env.ClientCertificateThumbprint is { Length: > 0 } thumbprint)
-                {
-                    certificate = ClientCertificateStore.Load(thumbprint);
-                    handler.ClientCertificates.Add(certificate);
-                }
-                else
-                {
-                    handler.ClientCertificateOptions = ClientCertificateOption.Automatic;
-                }
-                var client = CreateClient(handler);
-                _certificateClients.Add(env, (client, certificate));
-                return client;
+                disposed = true;
+                toRetire = created;
             }
-            catch
+            else if (_certificateClient != null && _certificateClient.Key == key && _certificateClient.TryAddRef())
             {
-                handler.Dispose();
-                certificate?.Dispose();
-                throw;
+                active = _certificateClient;
+                toRetire = created;
+            }
+            else if (_certificateEpoch != epoch)
+            {
+                // Cache was cleared or switched while loading; use only for this request without caching.
+                created.AddInitialRef(retired: true);
+                active = created;
+            }
+            else
+            {
+                toRetire = _certificateClient;
+                created.AddInitialRef();
+                _certificateClient = created;
+                active = created;
+                _certificateEpoch++;
             }
         }
+
+        toRetire?.Retire();
+        if (disposed)
+        {
+            throw new ObjectDisposedException(nameof(BitwardenApi));
+        }
+        return new ClientLease(active!.Client, active);
     }
 
     public async Task<PreloginResult> PreloginAsync(ServerEnvironment env, string email, CancellationToken ct = default)
     {
         var body = JsonContent(new JsonObject { ["email"] = email });
-        var client = ClientFor(env);
+        using var lease = AcquireClient(env);
+        var client = lease.Client;
         using var response = await client.PostAsync(env.IdentityUrl + "/accounts/prelogin/password", body, ct);
         if (response.IsSuccessStatusCode)
         {
@@ -207,7 +404,8 @@ public sealed class BitwardenApi : IDisposable
         {
             body["ssoEmail2FaSessionToken"] = ssoSessionToken;
         }
-        using var response = await ClientFor(env).PostAsync(env.ApiUrl + "/two-factor/send-email-login", JsonContent(body), ct);
+        using var lease = AcquireClient(env);
+        using var response = await lease.Client.PostAsync(env.ApiUrl + "/two-factor/send-email-login", JsonContent(body), ct);
         if (!response.IsSuccessStatusCode)
         {
             throw await ErrorAsync(response, ct);
@@ -218,7 +416,8 @@ public sealed class BitwardenApi : IDisposable
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, env.ApiUrl + "/sync?excludeDomains=true");
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
-        using var response = await ClientFor(env).SendAsync(request, ct);
+        using var lease = AcquireClient(env);
+        using var response = await lease.Client.SendAsync(request, ct);
         if (!response.IsSuccessStatusCode)
         {
             throw await ErrorAsync(response, ct);
@@ -244,7 +443,8 @@ public sealed class BitwardenApi : IDisposable
         {
             request.Content = JsonContent(body);
         }
-        using var response = await ClientFor(env).SendAsync(request, ct);
+        using var lease = AcquireClient(env);
+        using var response = await lease.Client.SendAsync(request, ct);
         if (!response.IsSuccessStatusCode)
         {
             throw await ErrorAsync(response, ct);
@@ -278,7 +478,8 @@ public sealed class BitwardenApi : IDisposable
         {
             request.Headers.Add("Auth-Email", authEmail);
         }
-        using var response = await ClientFor(env).SendAsync(request, ct);
+        using var lease = AcquireClient(env);
+        using var response = await lease.Client.SendAsync(request, ct);
         JsonNode? json = null;
         try
         {
@@ -369,16 +570,20 @@ public sealed class BitwardenApi : IDisposable
 
     public void Dispose()
     {
-        lock (_certificateClients)
+        CertificateClientEntry? old;
+        bool shouldDisposeDefault;
+        lock (_clientGate)
         {
+            shouldDisposeDefault = !_disposed;
             _disposed = true;
+            _certificateEpoch++;
+            old = _certificateClient;
+            _certificateClient = null;
+        }
+        old?.Retire();
+        if (shouldDisposeDefault)
+        {
             _http.Dispose();
-            foreach (var (client, certificate) in _certificateClients.Values)
-            {
-                client.Dispose();
-                certificate?.Dispose();
-            }
-            _certificateClients.Clear();
         }
     }
 }

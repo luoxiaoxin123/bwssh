@@ -43,6 +43,26 @@ public sealed class AccountState
             UseAutomaticClientCertificate = value.UseAutomaticClientCertificate;
         }
     }
+
+    public AccountState Clone() => new()
+    {
+        ServerKind = ServerKind,
+        BaseUrl = BaseUrl,
+        IdentityUrl = IdentityUrl,
+        ApiUrl = ApiUrl,
+        ClientCertificateThumbprint = ClientCertificateThumbprint,
+        UseAutomaticClientCertificate = UseAutomaticClientCertificate,
+        Email = Email,
+        UserId = UserId,
+        Kdf = Kdf,
+        Salt = Salt,
+        AccessToken = AccessToken,
+        AccessTokenExpiry = AccessTokenExpiry,
+        RefreshToken = RefreshToken,
+        ApiClientId = ApiClientId,
+        ApiClientSecret = ApiClientSecret,
+        NeedsReauth = NeedsReauth,
+    };
 }
 
 public sealed class PublicKeyEntry

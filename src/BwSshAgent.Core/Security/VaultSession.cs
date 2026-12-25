@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Security.Cryptography;
 using BwSshAgent.Core.Bitwarden;
 using BwSshAgent.Core.Crypto;
@@ -19,10 +20,38 @@ public sealed class UnlockException(string message) : Exception(message);
 /// </summary>
 public sealed class VaultSession
 {
+    // Lock ordering: always acquire _storageGate before _gate, never the reverse.
+    // Never invoke events or await while holding either lock.
     private readonly Lock _gate = new();
+    private readonly Lock _storageGate = new();
     private readonly Dictionary<string, SshPrivateKey> _privateKeys = new(StringComparer.OrdinalIgnoreCase);
     private SymmetricKey? _userKey;
     private List<PublicKeyEntry> _publicKeys = [];
+    private VaultState _state = VaultState.LoggedOut;
+    private AccountState? _account;
+    private VaultSnapshot? _snapshot;
+    private IReadOnlyList<string> _decryptErrors = [];
+    private bool _hasEverUnlocked;
+    private long _accountGeneration;
+
+    private sealed class PreparedKeys(
+        Dictionary<string, SshPrivateKey> privateKeys,
+        List<PublicKeyEntry> publicKeys,
+        List<string> errors) : IDisposable
+    {
+        public Dictionary<string, SshPrivateKey> PrivateKeys { get; } = privateKeys;
+        public List<PublicKeyEntry> PublicKeys { get; } = publicKeys;
+        public List<string> Errors { get; } = errors;
+
+        public void Dispose()
+        {
+            foreach (var key in PrivateKeys.Values)
+            {
+                key.Dispose();
+            }
+            PrivateKeys.Clear();
+        }
+    }
 
     public VaultSession()
     {
@@ -32,11 +61,73 @@ public sealed class VaultSession
 
     public PinProtector Pin { get; }
     public HelloProtector Hello { get; }
-    public VaultState State { get; private set; } = VaultState.LoggedOut;
-    public AccountState? Account { get; private set; }
-    public VaultSnapshot? Snapshot { get; private set; }
-    public IReadOnlyList<string> DecryptErrors { get; private set; } = [];
-    public bool HasEverUnlocked { get; private set; }
+
+    public VaultState State
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _state;
+            }
+        }
+    }
+
+    public AccountState? Account
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _account;
+            }
+        }
+    }
+
+    public VaultSnapshot? Snapshot
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _snapshot;
+            }
+        }
+    }
+
+    public IReadOnlyList<string> DecryptErrors
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _decryptErrors;
+            }
+        }
+    }
+
+    public bool HasEverUnlocked
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _hasEverUnlocked;
+            }
+        }
+    }
+
+    /// <summary>Monotonically incremented whenever the active account is initialized, replaced by login, or logged out.</summary>
+    public long AccountGeneration
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _accountGeneration;
+            }
+        }
+    }
 
     public IReadOnlyList<PublicKeyEntry> PublicKeys
     {
@@ -58,30 +149,85 @@ public sealed class VaultSession
     /// <summary>Raised when the vault is locked or logged out.</summary>
     public event Action? LockedOrLoggedOut;
 
-    public void Initialize()
+    public bool TryCaptureAccount([NotNullWhen(true)] out AccountState? account, out long generation)
     {
-        Account = AccountStore.LoadAccount();
-        Snapshot = AccountStore.LoadSnapshot();
-        if (Account == null)
+        lock (_gate)
         {
-            State = VaultState.LoggedOut;
-            return;
+            generation = _accountGeneration;
+            if (_state == VaultState.LoggedOut || _account == null)
+            {
+                account = null;
+                return false;
+            }
+            account = _account.Clone();
+            return true;
         }
-        _publicKeys = AccountStore.LoadPublicKeys();
-        State = VaultState.Locked;
     }
 
-    public void UpdateAccount(AccountState account)
+    public void Initialize()
     {
-        Account = account;
-        AccountStore.SaveAccount(account);
+        lock (_storageGate)
+        {
+            var account = AccountStore.LoadAccount();
+            var snapshot = AccountStore.LoadSnapshot();
+            var publicKeys = account == null ? [] : AccountStore.LoadPublicKeys();
+            lock (_gate)
+            {
+                ClearSecrets();
+                _accountGeneration++;
+                _account = account;
+                _snapshot = snapshot;
+                _publicKeys = publicKeys;
+                _decryptErrors = [];
+                _state = account == null ? VaultState.LoggedOut : VaultState.Locked;
+            }
+        }
+    }
+
+    public void UpdateAccount(AccountState account) => UpdateAccountCore(account, expectedGeneration: null);
+
+    public bool UpdateAccount(AccountState account, long expectedGeneration) => UpdateAccountCore(account, expectedGeneration);
+
+    private bool UpdateAccountCore(AccountState account, long? expectedGeneration)
+    {
+        lock (_storageGate)
+        {
+            AccountState saved;
+            lock (_gate)
+            {
+                if (_state == VaultState.LoggedOut || _account == null)
+                {
+                    return false;
+                }
+                if (expectedGeneration is { } gen && _accountGeneration != gen)
+                {
+                    return false;
+                }
+                saved = account.Clone();
+                _account = saved;
+            }
+            AccountStore.SaveAccount(saved);
+        }
         Changed?.Invoke();
+        return true;
     }
 
     public async Task UnlockWithMasterPasswordAsync(string password)
     {
-        var account = Account ?? throw new UnlockException(L.T("未登录。", "Not signed in."));
-        var snapshot = Snapshot ?? throw new UnlockException(L.T("本地没有密码库数据，请先联网同步。", "No local vault data, please sync while online."));
+        AccountState account;
+        VaultSnapshot snapshot;
+        long generation;
+        lock (_gate)
+        {
+            if (_state == VaultState.LoggedOut || _account == null)
+            {
+                throw new UnlockException(L.T("未登录。", "Not signed in."));
+            }
+            account = _account.Clone();
+            snapshot = _snapshot ?? throw new UnlockException(L.T("本地没有密码库数据，请先联网同步。", "No local vault data, please sync while online."));
+            generation = _accountGeneration;
+        }
+
         var encUserKey = snapshot.EncUserKey ?? throw new UnlockException(L.T("同步数据中缺少用户密钥。", "The sync data has no user key."));
         var kdf = snapshot.Kdf ?? account.Kdf ?? throw new UnlockException(L.T("缺少 KDF 参数，请重新登录。", "KDF parameters are missing, please sign in again."));
         var salt = snapshot.Salt ?? account.Salt ?? KeyDerivation.NormalizeEmailSalt(account.Email);
@@ -110,11 +256,12 @@ public sealed class VaultSession
         {
             throw new UnlockException(L.T("主密码不正确。", "Incorrect master password."));
         }
-        await UnlockWithUserKeyAsync(userKey, restorePin: true);
+        await UnlockWithUserKeyCoreAsync(userKey, restorePin: true, expectedGeneration: generation);
     }
 
     public async Task UnlockWithPinAsync(string pin)
     {
+        var generation = RequireUnlockableGeneration();
         SymmetricKey userKey;
         try
         {
@@ -124,11 +271,12 @@ public sealed class VaultSession
         {
             throw new UnlockException(ex.Message);
         }
-        await UnlockWithUserKeyAsync(userKey, restorePin: false);
+        await UnlockWithUserKeyCoreAsync(userKey, restorePin: false, expectedGeneration: generation);
     }
 
     public async Task UnlockWithHelloAsync()
     {
+        var generation = RequireUnlockableGeneration();
         SymmetricKey userKey;
         try
         {
@@ -138,71 +286,308 @@ public sealed class VaultSession
         {
             throw new UnlockException(ex.Message);
         }
-        await UnlockWithUserKeyAsync(userKey, restorePin: true);
+        await UnlockWithUserKeyCoreAsync(userKey, restorePin: true, expectedGeneration: generation);
     }
 
     /// <summary>Takes ownership of <paramref name="userKey"/>.</summary>
-    public async Task UnlockWithUserKeyAsync(SymmetricKey userKey, bool restorePin)
-    {
-        var snapshot = Snapshot ?? throw new UnlockException(L.T("本地没有密码库数据。", "No local vault data."));
-        try
-        {
-            LoadKeys(snapshot, userKey);
-        }
-        catch
-        {
-            userKey.Dispose();
-            throw;
-        }
+    public Task UnlockWithUserKeyAsync(SymmetricKey userKey, bool restorePin) =>
+        UnlockWithUserKeyCoreAsync(userKey, restorePin, expectedGeneration: null);
 
+    private long RequireUnlockableGeneration()
+    {
         lock (_gate)
         {
-            _userKey?.Dispose();
-            _userKey = userKey;
-            State = VaultState.Unlocked;
-            HasEverUnlocked = true;
+            if (_state == VaultState.LoggedOut || _account == null)
+            {
+                throw new UnlockException(L.T("未登录。", "Not signed in."));
+            }
+            if (_snapshot == null)
+            {
+                throw new UnlockException(L.T("本地没有密码库数据。", "No local vault data."));
+            }
+            return _accountGeneration;
         }
-        Log.Info($"Vault unlocked, {_privateKeys.Count} SSH key(s) loaded");
-        Changed?.Invoke();
-        Unlocked?.Invoke();
+    }
 
-        if (restorePin)
+    private async Task UnlockWithUserKeyCoreAsync(SymmetricKey userKey, bool restorePin, long? expectedGeneration)
+    {
+        PreparedKeys? prepared = null;
+        var userKeyOwned = true;
+        try
         {
-            await Pin.RestoreAfterUnlockAsync(userKey);
+            while (true)
+            {
+                VaultSnapshot snapshot;
+                lock (_gate)
+                {
+                    if (_state == VaultState.LoggedOut || _account == null || (expectedGeneration is { } gen && _accountGeneration != gen))
+                    {
+                        throw new UnlockException(L.T("未登录。", "Not signed in."));
+                    }
+                    snapshot = _snapshot ?? throw new UnlockException(L.T("本地没有密码库数据。", "No local vault data."));
+                }
+
+                prepared?.Dispose();
+                prepared = PrepareKeys(snapshot, userKey);
+
+                var snapshotChanged = false;
+                int loadedCount = 0;
+                IReadOnlyList<string>? errorsToLog = null;
+
+                lock (_storageGate)
+                {
+                    List<PublicKeyEntry>? publicKeysToSave = null;
+                    lock (_gate)
+                    {
+                        if (_state == VaultState.LoggedOut || _account == null || (expectedGeneration is { } gen && _accountGeneration != gen))
+                        {
+                            throw new UnlockException(L.T("未登录。", "Not signed in."));
+                        }
+                        if (!ReferenceEquals(_snapshot, snapshot))
+                        {
+                            snapshotChanged = true;
+                        }
+                        else
+                        {
+                            InstallPreparedKeysLocked(prepared);
+                            loadedCount = _privateKeys.Count;
+                            publicKeysToSave = prepared.PublicKeys;
+                            errorsToLog = prepared.Errors;
+                            prepared = null;
+                            _userKey?.Dispose();
+                            _userKey = userKey;
+                            userKeyOwned = false;
+                            _state = VaultState.Unlocked;
+                            _hasEverUnlocked = true;
+                        }
+                    }
+
+                    if (!snapshotChanged && publicKeysToSave != null)
+                    {
+                        AccountStore.SavePublicKeys(publicKeysToSave);
+                    }
+                }
+
+                if (snapshotChanged)
+                {
+                    continue;
+                }
+
+                if (errorsToLog != null)
+                {
+                    foreach (var e in errorsToLog)
+                    {
+                        Log.Warn("Key load: " + e);
+                    }
+                }
+                Log.Info($"Vault unlocked, {loadedCount} SSH key(s) loaded");
+                Changed?.Invoke();
+                Unlocked?.Invoke();
+
+                if (restorePin)
+                {
+                    using var copy = CopyUserKey();
+                    if (copy != null)
+                    {
+                        await Pin.RestoreAfterUnlockAsync(copy);
+                    }
+                }
+                return;
+            }
+        }
+        finally
+        {
+            prepared?.Dispose();
+            if (userKeyOwned)
+            {
+                userKey.Dispose();
+            }
         }
     }
 
     public async Task SetLoggedInAsync(AccountState account, VaultSnapshot snapshot, SymmetricKey userKey)
     {
-        var previousUser = Account?.UserId;
-        if (previousUser != null && !string.Equals(previousUser, account.UserId, StringComparison.OrdinalIgnoreCase))
+        PreparedKeys? prepared = null;
+        var userKeyOwned = true;
+        try
         {
-            Pin.Disable();
-            await Hello.DisableAsync();
+            prepared = PrepareKeys(snapshot, userKey);
+
+            string? previousUser;
+            lock (_gate)
+            {
+                previousUser = _account?.UserId;
+            }
+            if (previousUser != null && !string.Equals(previousUser, account.UserId, StringComparison.OrdinalIgnoreCase))
+            {
+                Pin.Disable();
+                await Hello.DisableAsync();
+            }
+
+            int loadedCount;
+            IReadOnlyList<string> errorsToLog;
+            lock (_storageGate)
+            {
+                AccountState saved;
+                List<PublicKeyEntry> publicKeysToSave;
+                lock (_gate)
+                {
+                    _accountGeneration++;
+                    saved = account.Clone();
+                    _account = saved;
+                    _snapshot = snapshot;
+                    InstallPreparedKeysLocked(prepared);
+                    loadedCount = _privateKeys.Count;
+                    publicKeysToSave = prepared.PublicKeys;
+                    errorsToLog = prepared.Errors;
+                    prepared = null;
+                    _userKey?.Dispose();
+                    _userKey = userKey;
+                    userKeyOwned = false;
+                    _state = VaultState.Unlocked;
+                    _hasEverUnlocked = true;
+                }
+                AccountStore.SaveAccount(saved);
+                AccountStore.SaveSnapshot(snapshot);
+                AccountStore.SavePublicKeys(publicKeysToSave);
+            }
+
+            foreach (var e in errorsToLog)
+            {
+                Log.Warn("Key load: " + e);
+            }
+            Log.Info($"Vault unlocked, {loadedCount} SSH key(s) loaded");
+            Changed?.Invoke();
+            Unlocked?.Invoke();
+
+            using var copy = CopyUserKey();
+            if (copy != null)
+            {
+                await Pin.RestoreAfterUnlockAsync(copy);
+            }
         }
-        Account = account;
-        Snapshot = snapshot;
-        AccountStore.SaveAccount(account);
-        AccountStore.SaveSnapshot(snapshot);
-        await UnlockWithUserKeyAsync(userKey, restorePin: true);
+        finally
+        {
+            prepared?.Dispose();
+            if (userKeyOwned)
+            {
+                userKey.Dispose();
+            }
+        }
     }
 
     /// <summary>Applies a fresh sync. If unlocked, re-decrypts keys with the current user key.</summary>
-    public void ApplySnapshot(VaultSnapshot snapshot)
+    public void ApplySnapshot(VaultSnapshot snapshot) => ApplySnapshotCore(snapshot, expectedGeneration: null);
+
+    /// <summary>Applies a fresh sync only if the account generation still matches; returns false if stale.</summary>
+    public bool ApplySnapshot(VaultSnapshot snapshot, long expectedGeneration) => ApplySnapshotCore(snapshot, expectedGeneration);
+
+    private bool ApplySnapshotCore(VaultSnapshot snapshot, long? expectedGeneration)
     {
-        Snapshot = snapshot;
-        AccountStore.SaveSnapshot(snapshot);
-        lock (_gate)
+        PreparedKeys? prepared = null;
+        try
         {
-            if (State == VaultState.Unlocked && _userKey != null)
+            while (true)
             {
-                LoadKeys(snapshot, _userKey);
+                SymmetricKey? userKeyCopy = null;
+                lock (_gate)
+                {
+                    if (_state == VaultState.LoggedOut || _account == null)
+                    {
+                        return false;
+                    }
+                    if (expectedGeneration is { } gen && _accountGeneration != gen)
+                    {
+                        return false;
+                    }
+                    if (!string.Equals(snapshot.UserId, _account.UserId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return false;
+                    }
+                    if (_state == VaultState.Unlocked && _userKey != null && prepared == null)
+                    {
+                        userKeyCopy = CloneKey(_userKey);
+                    }
+                }
+
+                if (userKeyCopy != null)
+                {
+                    using (userKeyCopy)
+                    {
+                        prepared = PrepareKeys(snapshot, userKeyCopy);
+                    }
+                }
+
+                var needDecrypt = false;
+                IReadOnlyList<string>? errorsToLog = null;
+
+                lock (_storageGate)
+                {
+                    List<PublicKeyEntry>? publicKeysToSave = null;
+                    lock (_gate)
+                    {
+                        if (_state == VaultState.LoggedOut || _account == null)
+                        {
+                            return false;
+                        }
+                        if (expectedGeneration is { } gen && _accountGeneration != gen)
+                        {
+                            return false;
+                        }
+                        if (!string.Equals(snapshot.UserId, _account.UserId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return false;
+                        }
+                        if (_state == VaultState.Unlocked && _userKey != null && prepared == null)
+                        {
+                            needDecrypt = true;
+                        }
+                        else
+                        {
+                            _snapshot = snapshot;
+                            if (_state == VaultState.Unlocked && _userKey != null && prepared != null)
+                            {
+                                InstallPreparedKeysLocked(prepared);
+                                publicKeysToSave = prepared.PublicKeys;
+                                errorsToLog = prepared.Errors;
+                                prepared = null;
+                            }
+                        }
+                    }
+
+                    if (!needDecrypt)
+                    {
+                        AccountStore.SaveSnapshot(snapshot);
+                        if (publicKeysToSave != null)
+                        {
+                            AccountStore.SavePublicKeys(publicKeysToSave);
+                        }
+                    }
+                }
+
+                if (needDecrypt)
+                {
+                    continue;
+                }
+
+                if (errorsToLog != null)
+                {
+                    foreach (var e in errorsToLog)
+                    {
+                        Log.Warn("Key load: " + e);
+                    }
+                }
+                Changed?.Invoke();
+                return true;
             }
         }
-        Changed?.Invoke();
+        finally
+        {
+            prepared?.Dispose();
+        }
     }
 
-    private void LoadKeys(VaultSnapshot snapshot, SymmetricKey userKey)
+    private static PreparedKeys PrepareKeys(VaultSnapshot snapshot, SymmetricKey userKey)
     {
         var result = VaultDecryptor.DecryptSshKeys(snapshot, userKey);
         var loaded = new Dictionary<string, SshPrivateKey>(StringComparer.OrdinalIgnoreCase);
@@ -233,25 +618,23 @@ public sealed class VaultSession
             }
         }
 
-        lock (_gate)
+        return new PreparedKeys(loaded, publicKeys, errors);
+    }
+
+    private void InstallPreparedKeysLocked(PreparedKeys prepared)
+    {
+        foreach (var old in _privateKeys.Values)
         {
-            foreach (var old in _privateKeys.Values)
-            {
-                old.Dispose();
-            }
-            _privateKeys.Clear();
-            foreach (var kv in loaded)
-            {
-                _privateKeys[kv.Key] = kv.Value;
-            }
-            _publicKeys = publicKeys;
-            DecryptErrors = errors;
+            old.Dispose();
         }
-        foreach (var e in errors)
+        _privateKeys.Clear();
+        foreach (var kv in prepared.PrivateKeys)
         {
-            Log.Warn("Key load: " + e);
+            _privateKeys[kv.Key] = kv.Value;
         }
-        AccountStore.SavePublicKeys(publicKeys);
+        prepared.PrivateKeys.Clear();
+        _publicKeys = prepared.PublicKeys;
+        _decryptErrors = prepared.Errors;
     }
 
     public PublicKeyEntry? FindPublicKey(ReadOnlySpan<byte> blob)
@@ -273,7 +656,7 @@ public sealed class VaultSession
     {
         lock (_gate)
         {
-            if (State != VaultState.Unlocked || !_privateKeys.TryGetValue(cipherId, out var key))
+            if (_state != VaultState.Unlocked || !_privateKeys.TryGetValue(cipherId, out var key))
             {
                 return null;
             }
@@ -286,19 +669,20 @@ public sealed class VaultSession
     {
         lock (_gate)
         {
-            if (_userKey == null)
-            {
-                return null;
-            }
-            var bytes = _userKey.ToBytes();
-            try
-            {
-                return new SymmetricKey(bytes);
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(bytes);
-            }
+            return _userKey == null ? null : CloneKey(_userKey);
+        }
+    }
+
+    private static SymmetricKey CloneKey(SymmetricKey key)
+    {
+        var bytes = key.ToBytes();
+        try
+        {
+            return new SymmetricKey(bytes);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(bytes);
         }
     }
 
@@ -306,12 +690,12 @@ public sealed class VaultSession
     {
         lock (_gate)
         {
-            if (State != VaultState.Unlocked)
+            if (_state != VaultState.Unlocked)
             {
                 return;
             }
             ClearSecrets();
-            State = VaultState.Locked;
+            _state = VaultState.Locked;
         }
         Log.Info("Vault locked: " + reason);
         GC.Collect();
@@ -321,15 +705,20 @@ public sealed class VaultSession
 
     public void Logout()
     {
-        lock (_gate)
+        lock (_storageGate)
         {
-            ClearSecrets();
-            _publicKeys = [];
-            State = VaultState.LoggedOut;
+            lock (_gate)
+            {
+                _accountGeneration++;
+                ClearSecrets();
+                _publicKeys = [];
+                _decryptErrors = [];
+                _account = null;
+                _snapshot = null;
+                _state = VaultState.LoggedOut;
+            }
+            AccountStore.DeleteAccountData();
         }
-        Account = null;
-        Snapshot = null;
-        AccountStore.DeleteAccountData();
         Pin.Disable();
         _ = Hello.DisableAsync();
         Log.Info("Logged out");

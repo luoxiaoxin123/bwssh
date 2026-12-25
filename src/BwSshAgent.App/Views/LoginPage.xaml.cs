@@ -14,6 +14,7 @@ public sealed partial class LoginPage : Page
 {
     private MainWindow? _window;
     private bool _choosingClientCertificate;
+    private bool _navigatedAway;
     private AppHost Host => _window!.Host;
 
     public LoginPage()
@@ -27,6 +28,7 @@ public sealed partial class LoginPage : Page
     protected override void OnNavigatedTo(NavigationEventArgs e)
     {
         _window = (MainWindow)e.Parameter;
+        _navigatedAway = false;
         var account = Host.Session.Account;
         if (account != null)
         {
@@ -50,6 +52,12 @@ public sealed partial class LoginPage : Page
             NoticeBar.Message = L.T("登录令牌已失效，重新登录后即可继续同步。已缓存的密钥和 PIN / Windows Hello 设置会保留。", "Your session expired. Sign in again to resume syncing. Cached keys, PIN and Windows Hello settings are kept.");
             NoticeBar.IsOpen = account.NeedsReauth;
         }
+    }
+
+    protected override void OnNavigatedFrom(NavigationEventArgs e)
+    {
+        _navigatedAway = true;
+        base.OnNavigatedFrom(e);
     }
 
     private void OnServerChanged(object sender, SelectionChangedEventArgs e) =>
@@ -210,6 +218,10 @@ public sealed partial class LoginPage : Page
 
     private void Handle(LoginStep step)
     {
+        if (_navigatedAway)
+        {
+            return;
+        }
         switch (step)
         {
             case LoginStep.Done:
@@ -226,6 +238,8 @@ public sealed partial class LoginPage : Page
                 break;
             case LoginStep.Error err:
                 ShowError(err.Message);
+                break;
+            case LoginStep.Cancelled:
                 break;
         }
     }

@@ -24,11 +24,26 @@ public sealed partial class MainWindow : Window
         WindowHelpers.CenterOnScreen(this);
 
         _host.StateChanged += OnStateChanged;
-        Closed += (_, _) => _host.StateChanged -= OnStateChanged;
+        Closed += OnClosed;
         NavigateForState();
     }
 
     public AppHost Host => _host;
+
+    private void OnClosed(object sender, WindowEventArgs args)
+    {
+        _host.StateChanged -= OnStateChanged;
+        if (_forceLogin)
+        {
+            _forceLogin = false;
+            _host.Accounts.CancelLogin();
+            _host.EndRelogin();
+        }
+        else if (RootFrame.Content is LoginPage)
+        {
+            _host.Accounts.CancelLogin();
+        }
+    }
 
     public void BringToFront()
     {
@@ -40,16 +55,24 @@ public sealed partial class MainWindow : Window
         WindowFocus.ForceForeground(WinRT.Interop.WindowNative.GetWindowHandle(this));
     }
 
-    /// <summary>Show the login page even though an account exists (re-login after the session expired).</summary>
+    /// <summary>Show the login page even though an account exists (re-login after the session expired or to update self-hosted settings).</summary>
     public void ShowLogin()
     {
-        _forceLogin = true;
+        if (!_forceLogin)
+        {
+            _forceLogin = true;
+            _host.BeginRelogin();
+        }
         NavigateForState();
     }
 
     public void LoginFinished()
     {
-        _forceLogin = false;
+        if (_forceLogin)
+        {
+            _forceLogin = false;
+            _host.EndRelogin();
+        }
         NavigateForState();
     }
 

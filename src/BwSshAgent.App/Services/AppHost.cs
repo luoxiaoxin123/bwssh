@@ -20,6 +20,8 @@ public sealed class AppHost
     private MainWindow? _mainWindow;
     private Timer? _minuteTimer;
     private DateTimeOffset _lastSyncAttempt = DateTimeOffset.MinValue;
+    private long _reloginStartGeneration;
+    private bool _syncCanceledForRelogin;
     private bool _exiting;
 
     private AppHost(DispatcherQueue dispatcher)
@@ -264,8 +266,56 @@ public sealed class AppHost
         await Pipe.RestartAsync(Settings.PipeName);
     }
 
+    public void BeginRelogin()
+    {
+        _reloginStartGeneration = Session.AccountGeneration;
+        if (Accounts.BeginRelogin())
+        {
+            _syncCanceledForRelogin = true;
+        }
+    }
+
+    public void EndRelogin()
+    {
+        Accounts.EndRelogin();
+        var reloginSucceeded = Session.AccountGeneration != _reloginStartGeneration;
+        var shouldResumeSync = _syncCanceledForRelogin;
+        _syncCanceledForRelogin = false;
+
+        if (_exiting || Session.State == VaultState.LoggedOut)
+        {
+            return;
+        }
+        if (reloginSucceeded)
+        {
+            _lastSyncAttempt = DateTimeOffset.Now;
+            return;
+        }
+        if (Session.Account?.NeedsReauth == true)
+        {
+            return;
+        }
+        if (shouldResumeSync ||
+            (Settings.SyncIntervalMinutes > 0 &&
+             DateTimeOffset.Now - _lastSyncAttempt >= TimeSpan.FromMinutes(Settings.SyncIntervalMinutes)))
+        {
+            _ = SyncNowAsync();
+        }
+    }
+
+    public void Logout()
+    {
+        _syncCanceledForRelogin = false;
+        _lastSyncAttempt = DateTimeOffset.MinValue;
+        Accounts.Logout();
+    }
+
     public async Task<bool> SyncNowAsync()
     {
+        if (_exiting || Session.State == VaultState.LoggedOut || Accounts.IsSyncPaused)
+        {
+            return false;
+        }
         _lastSyncAttempt = DateTimeOffset.Now;
         return await Accounts.SyncAsync();
     }
@@ -283,10 +333,22 @@ public sealed class AppHost
     private void OnUnlocked()
     {
         RaiseStateChanged();
-        if (DateTimeOffset.Now - _lastSyncAttempt > TimeSpan.FromMinutes(1))
+        Dispatcher.TryEnqueue(() =>
         {
-            Dispatcher.TryEnqueue(() => _ = SyncNowAsync());
-        }
+            if (_exiting || Accounts.IsSyncPaused)
+            {
+                return;
+            }
+            if (Accounts.LastSync is { } lastSync && DateTimeOffset.UtcNow - lastSync <= TimeSpan.FromMinutes(1))
+            {
+                _lastSyncAttempt = DateTimeOffset.Now;
+                return;
+            }
+            if (DateTimeOffset.Now - _lastSyncAttempt > TimeSpan.FromMinutes(1))
+            {
+                _ = SyncNowAsync();
+            }
+        });
     }
 
     private void OnTimer()
@@ -297,7 +359,8 @@ public sealed class AppHost
             Session.Lock(L.T($"空闲 {Settings.LockAfterIdleMinutes} 分钟", $"idle for {Settings.LockAfterIdleMinutes} min"));
         }
 
-        if (Settings.SyncIntervalMinutes > 0 && Session.State != VaultState.LoggedOut && !Accounts.Syncing &&
+        if (Settings.SyncIntervalMinutes > 0 && Session.State != VaultState.LoggedOut &&
+            !Accounts.Syncing && !Accounts.IsSyncPaused &&
             DateTimeOffset.Now - _lastSyncAttempt >= TimeSpan.FromMinutes(Settings.SyncIntervalMinutes))
         {
             _ = SyncNowAsync();
@@ -348,6 +411,7 @@ public sealed class AppHost
         catch (Exception)
         {
         }
+        Accounts.Dispose();
         Toasts.Unregister();
         Tray.Dispose();
         Application.Current.Exit();
