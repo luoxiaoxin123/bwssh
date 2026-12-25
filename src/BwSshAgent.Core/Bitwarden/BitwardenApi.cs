@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -49,21 +50,72 @@ public sealed class BitwardenApi : IDisposable
     public const string DeviceType = "6"; // WindowsDesktop
 
     private readonly HttpClient _http;
+    private readonly Dictionary<ServerEnvironment, (HttpClient Client, X509Certificate2? Certificate)> _certificateClients = new();
+    private bool _disposed;
 
-    public BitwardenApi(HttpMessageHandler? handler = null)
+    public BitwardenApi(HttpMessageHandler? handler = null) => _http = CreateClient(handler);
+
+    private static HttpClient CreateClient(HttpMessageHandler? handler)
     {
-        _http = handler == null ? new HttpClient() : new HttpClient(handler);
-        _http.Timeout = TimeSpan.FromSeconds(60);
-        _http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-        _http.DefaultRequestHeaders.Add("Device-Type", DeviceType);
-        _http.DefaultRequestHeaders.Add("Bitwarden-Client-Name", ClientName);
-        _http.DefaultRequestHeaders.Add("Bitwarden-Client-Version", ClientVersion);
+        var client = handler == null ? new HttpClient() : new HttpClient(handler);
+        client.Timeout = TimeSpan.FromSeconds(60);
+        client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        client.DefaultRequestHeaders.Add("Device-Type", DeviceType);
+        client.DefaultRequestHeaders.Add("Bitwarden-Client-Name", ClientName);
+        client.DefaultRequestHeaders.Add("Bitwarden-Client-Version", ClientVersion);
+        return client;
+    }
+
+    private HttpClient ClientFor(ServerEnvironment env)
+    {
+        if (!env.UsesClientCertificate)
+        {
+            return _http;
+        }
+        if (env.Kind != ServerKind.SelfHosted || !env.UsesHttpsForBitwarden)
+        {
+            throw new BitwardenApiException(L.T("客户端证书仅用于自托管 HTTPS 服务。", "Client certificates require self-hosted HTTPS endpoints."));
+        }
+
+        lock (_certificateClients)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_certificateClients.TryGetValue(env, out var existing))
+            {
+                return existing.Client;
+            }
+
+            var handler = new HttpClientHandler { AllowAutoRedirect = false };
+            X509Certificate2? certificate = null;
+            try
+            {
+                if (env.ClientCertificateThumbprint is { Length: > 0 } thumbprint)
+                {
+                    certificate = ClientCertificateStore.Load(thumbprint);
+                    handler.ClientCertificates.Add(certificate);
+                }
+                else
+                {
+                    handler.ClientCertificateOptions = ClientCertificateOption.Automatic;
+                }
+                var client = CreateClient(handler);
+                _certificateClients.Add(env, (client, certificate));
+                return client;
+            }
+            catch
+            {
+                handler.Dispose();
+                certificate?.Dispose();
+                throw;
+            }
+        }
     }
 
     public async Task<PreloginResult> PreloginAsync(ServerEnvironment env, string email, CancellationToken ct = default)
     {
         var body = JsonContent(new JsonObject { ["email"] = email });
-        using var response = await _http.PostAsync(env.IdentityUrl + "/accounts/prelogin/password", body, ct);
+        var client = ClientFor(env);
+        using var response = await client.PostAsync(env.IdentityUrl + "/accounts/prelogin/password", body, ct);
         if (response.IsSuccessStatusCode)
         {
             var json = await ReadJsonAsync(response, ct);
@@ -82,7 +134,7 @@ public sealed class BitwardenApi : IDisposable
 
         // Older servers and Vaultwarden.
         body = JsonContent(new JsonObject { ["email"] = email });
-        using var legacy = await _http.PostAsync(env.IdentityUrl + "/accounts/prelogin", body, ct);
+        using var legacy = await client.PostAsync(env.IdentityUrl + "/accounts/prelogin", body, ct);
         if (!legacy.IsSuccessStatusCode)
         {
             throw await ErrorAsync(legacy, ct);
@@ -155,7 +207,7 @@ public sealed class BitwardenApi : IDisposable
         {
             body["ssoEmail2FaSessionToken"] = ssoSessionToken;
         }
-        using var response = await _http.PostAsync(env.ApiUrl + "/two-factor/send-email-login", JsonContent(body), ct);
+        using var response = await ClientFor(env).PostAsync(env.ApiUrl + "/two-factor/send-email-login", JsonContent(body), ct);
         if (!response.IsSuccessStatusCode)
         {
             throw await ErrorAsync(response, ct);
@@ -166,7 +218,7 @@ public sealed class BitwardenApi : IDisposable
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, env.ApiUrl + "/sync?excludeDomains=true");
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
-        using var response = await _http.SendAsync(request, ct);
+        using var response = await ClientFor(env).SendAsync(request, ct);
         if (!response.IsSuccessStatusCode)
         {
             throw await ErrorAsync(response, ct);
@@ -175,24 +227,24 @@ public sealed class BitwardenApi : IDisposable
     }
 
     public Task CreateCipherAsync(ServerEnvironment env, string accessToken, JsonObject request, CancellationToken ct = default) =>
-        SendAuthorizedAsync(HttpMethod.Post, env.ApiUrl + "/ciphers", accessToken, request, ct);
+        SendAuthorizedAsync(env, HttpMethod.Post, "/ciphers", accessToken, request, ct);
 
     public Task UpdateCipherAsync(ServerEnvironment env, string accessToken, string id, JsonObject request, CancellationToken ct = default) =>
-        SendAuthorizedAsync(HttpMethod.Put, env.ApiUrl + "/ciphers/" + Uri.EscapeDataString(id), accessToken, request, ct);
+        SendAuthorizedAsync(env, HttpMethod.Put, "/ciphers/" + Uri.EscapeDataString(id), accessToken, request, ct);
 
     /// <summary>Moves the item to the trash (soft delete); it can be restored from the web vault.</summary>
     public Task SoftDeleteCipherAsync(ServerEnvironment env, string accessToken, string id, CancellationToken ct = default) =>
-        SendAuthorizedAsync(HttpMethod.Put, env.ApiUrl + "/ciphers/" + Uri.EscapeDataString(id) + "/delete", accessToken, null, ct);
+        SendAuthorizedAsync(env, HttpMethod.Put, "/ciphers/" + Uri.EscapeDataString(id) + "/delete", accessToken, null, ct);
 
-    private async Task SendAuthorizedAsync(HttpMethod method, string url, string accessToken, JsonObject? body, CancellationToken ct)
+    private async Task SendAuthorizedAsync(ServerEnvironment env, HttpMethod method, string path, string accessToken, JsonObject? body, CancellationToken ct)
     {
-        using var request = new HttpRequestMessage(method, url);
+        using var request = new HttpRequestMessage(method, env.ApiUrl + path);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
         if (body != null)
         {
             request.Content = JsonContent(body);
         }
-        using var response = await _http.SendAsync(request, ct);
+        using var response = await ClientFor(env).SendAsync(request, ct);
         if (!response.IsSuccessStatusCode)
         {
             throw await ErrorAsync(response, ct);
@@ -226,7 +278,7 @@ public sealed class BitwardenApi : IDisposable
         {
             request.Headers.Add("Auth-Email", authEmail);
         }
-        using var response = await _http.SendAsync(request, ct);
+        using var response = await ClientFor(env).SendAsync(request, ct);
         JsonNode? json = null;
         try
         {
@@ -315,5 +367,18 @@ public sealed class BitwardenApi : IDisposable
     private static StringContent JsonContent(JsonNode node) =>
         new(node.ToJsonString(), Encoding.UTF8, "application/json");
 
-    public void Dispose() => _http.Dispose();
+    public void Dispose()
+    {
+        lock (_certificateClients)
+        {
+            _disposed = true;
+            _http.Dispose();
+            foreach (var (client, certificate) in _certificateClients.Values)
+            {
+                client.Dispose();
+                certificate?.Dispose();
+            }
+            _certificateClients.Clear();
+        }
+    }
 }

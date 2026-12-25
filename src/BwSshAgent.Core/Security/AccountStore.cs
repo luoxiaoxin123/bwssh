@@ -12,6 +12,8 @@ public sealed class AccountState
     public string? BaseUrl { get; set; }
     public string? IdentityUrl { get; set; }
     public string? ApiUrl { get; set; }
+    public string? ClientCertificateThumbprint { get; set; }
+    public bool UseAutomaticClientCertificate { get; set; }
     public string Email { get; set; } = "";
     public string UserId { get; set; } = "";
     public KdfConfig? Kdf { get; set; }
@@ -26,13 +28,19 @@ public sealed class AccountState
     [JsonIgnore]
     public ServerEnvironment Environment
     {
-        get => new(ServerKind, BaseUrl, IdentityUrl, ApiUrl);
+        get => new(ServerKind, BaseUrl, IdentityUrl, ApiUrl)
+        {
+            ClientCertificateThumbprint = ClientCertificateThumbprint,
+            UseAutomaticClientCertificate = UseAutomaticClientCertificate,
+        };
         set
         {
             ServerKind = value.Kind;
             BaseUrl = value.BaseUrl;
             IdentityUrl = value.CustomIdentityUrl;
             ApiUrl = value.CustomApiUrl;
+            ClientCertificateThumbprint = value.ClientCertificateThumbprint;
+            UseAutomaticClientCertificate = value.UseAutomaticClientCertificate;
         }
     }
 }

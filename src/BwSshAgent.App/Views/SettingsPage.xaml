@@ -78,6 +78,7 @@
                 <StackPanel Spacing="10">
                     <TextBlock x:Name="AccountText" TextWrapping="Wrap" />
                     <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button x:Name="ReloginButton" Content="{l:T Zh='重新登录', En='Sign in again'}" Click="OnRelogin" />
                         <Button Content="{l:T Zh='退出登录', En='Sign out'}" Click="OnLogout" />
                         <Button Content="{l:T Zh='退出程序', En='Exit bwssh'}" Click="OnExit" />
                     </StackPanel>

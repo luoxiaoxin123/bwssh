@@ -63,6 +63,7 @@ public sealed partial class SettingsPage : Page, IRefreshable
             session.Pin.IsPersistent ? L.T("PIN 在重启后仍可使用。", "The PIN keeps working after a restart.") : L.T("每次启动后需要先用主密码或 Windows Hello 解锁一次，之后才能用 PIN。", "After each start, unlock once with your master password or Windows Hello before the PIN works.");
         ToastStatusText.Text = Host.Toasts.ToastStatus;
         var account = session.Account;
+        ReloginButton.Visibility = account?.ServerKind == Core.Bitwarden.ServerKind.SelfHosted ? Visibility.Visible : Visibility.Collapsed;
         AccountText.Text = account == null ? L.T("未登录", "Signed out") : $"{account.Email} · {account.Environment.DisplayName}" +
             (account.ApiClientId != null ? L.T(" · API Key 登录", " · API key sign-in") : "");
         _loading = false;
@@ -75,6 +76,8 @@ public sealed partial class SettingsPage : Page, IRefreshable
             Host.SaveSettings();
         }
     }
+
+    private void OnRelogin(object sender, RoutedEventArgs e) => _window!.ShowLogin();
 
     private void OnPromptModeChanged(object sender, SelectionChangedEventArgs e)
     {
