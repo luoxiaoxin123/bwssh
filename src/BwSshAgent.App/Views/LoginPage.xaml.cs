@@ -13,6 +13,7 @@ namespace BwSshAgent.App.Views;
 public sealed partial class LoginPage : Page
 {
     private MainWindow? _window;
+    private bool _choosingClientCertificate;
     private AppHost Host => _window!.Host;
 
     public LoginPage()
@@ -56,6 +57,10 @@ public sealed partial class LoginPage : Page
 
     private async void OnChooseClientCertificate(object sender, RoutedEventArgs e)
     {
+        if (_choosingClientCertificate || Busy.IsActive || sender is not Button button)
+        {
+            return;
+        }
         IReadOnlyList<ClientCertificateInfo> certificates;
         try
         {
@@ -91,8 +96,9 @@ public sealed partial class LoginPage : Page
             details.Children.Add(new TextBlock { Text = certificate.Thumbprint, TextWrapping = TextWrapping.Wrap });
             list.Items.Add(new ListViewItem { Content = details, Tag = certificate.Thumbprint });
         }
+        var thumbprint = ServerEnvironment.NormalizeClientCertificateThumbprint(ClientCertificateBox.Text);
         list.SelectedItem = list.Items.OfType<ListViewItem>().FirstOrDefault(item =>
-            string.Equals((string)item.Tag, ClientCertificateBox.Text.Trim(), StringComparison.OrdinalIgnoreCase));
+            string.Equals((string)item.Tag, thumbprint, StringComparison.OrdinalIgnoreCase));
 
         var dialog = new ContentDialog
         {
@@ -104,11 +110,21 @@ public sealed partial class LoginPage : Page
             IsPrimaryButtonEnabled = list.SelectedItem != null,
         };
         list.SelectionChanged += (_, _) => dialog.IsPrimaryButtonEnabled = list.SelectedItem != null;
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary && list.SelectedItem is ListViewItem selected)
+        _choosingClientCertificate = true;
+        button.IsEnabled = false;
+        try
         {
-            ClientCertificateBox.Text = (string)selected.Tag;
-            AutomaticClientCertificateBox.IsChecked = false;
-            ErrorBar.IsOpen = false;
+            if (await dialog.ShowAsync() == ContentDialogResult.Primary && list.SelectedItem is ListViewItem selected)
+            {
+                ClientCertificateBox.Text = (string)selected.Tag;
+                AutomaticClientCertificateBox.IsChecked = false;
+                ErrorBar.IsOpen = false;
+            }
+        }
+        finally
+        {
+            button.IsEnabled = true;
+            _choosingClientCertificate = false;
         }
     }
 
@@ -143,6 +159,10 @@ public sealed partial class LoginPage : Page
 
     private async void OnLogin(object sender, RoutedEventArgs e)
     {
+        if (_choosingClientCertificate)
+        {
+            return;
+        }
         ErrorBar.IsOpen = false;
         var env = BuildEnvironment();
         if (env == null)
